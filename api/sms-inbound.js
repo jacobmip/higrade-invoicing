@@ -35,6 +35,7 @@
 // checked before a customer sees it. It lives on this route because the
 // project is at Vercel Hobby's 12-function cap.
 
+import { hawaiiLocalToDate } from './_lib/call-followup.js';
 import {
   rpc, readBody, fullUrl, webhookSecret, secretMatches, validateTwilioSignature, twilioAuthToken,
   rehostTwilioMedia, getSetting, sendTwilioSms, supabaseUrl,
@@ -104,6 +105,14 @@ async function appPlaceCall(res, user, params) {
   const name = String(params.name || '').trim() || null;
   const context = String(params.context || '').trim().slice(0, 1000) || null;
   const invoiceId = String(params.invoice_id || '').trim() || null;
+  // v1.91.0: "call him tomorrow morning" is a time, not "now". Hawaii wall
+  // clock YYYY-MM-DDTHH:MM; the runner dials it once it is due.
+  let scheduledFor = null;
+  if (params.when) {
+    const d = hawaiiLocalToDate(params.when);
+    if (!d) return jsonOut(res, 400, { error: 'when must be YYYY-MM-DDTHH:MM Hawaii time' });
+    if (d.getTime() > Date.now() + 60e3) scheduledFor = d.toISOString();
+  }
 
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!key) return jsonOut(res, 500, { error: 'Server not configured' });
@@ -126,6 +135,7 @@ async function appPlaceCall(res, user, params) {
       headers: { ...headers, Prefer: 'return=representation' },
       body: JSON.stringify({
         phone, client_name: name, purpose: about, context, invoice_id: invoiceId,
+        ...(scheduledFor ? { scheduled_for: scheduledFor } : {}),
         queued_by: `app chat (${user.email || user.id})`, approval_token: token,
       }),
     });

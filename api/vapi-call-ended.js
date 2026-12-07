@@ -19,6 +19,7 @@
 // Security: Vapi lets you set custom headers on a server URL. Send
 // x-webhook-secret matching SMS_WEBHOOK_SECRET, or append ?k=<secret>.
 
+import { callOutcome, followUpTexts, topicFromContext } from './_lib/call-followup.js';
 import { fixFiledAddress } from './_lib/address-split.js';
 import { verifyAddress, clientAddressFields } from './_lib/address-verify.js';
 import { telegramNotify } from './_lib/convert-estimate.js';
@@ -359,9 +360,22 @@ const dripMessages = (name, missed = false) => [
   `Aloha ${name}, one last check-in from HI Grade Plumbing. If you still need a hand, reply or call ${DRIP_PHONE}. If you are all set, wishing you a great day! Reply STOP to opt out.`,
 ];
 
+// The call_queue row this outbound call was dialled from (app chat, Telegram
+// runner or the Yelp follow-up script), for its name and follow-up topic.
+async function callQueueRow(callId) {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key || !callId) return null;
+  try {
+    const r = await fetch(`${supabaseUrl()}/rest/v1/call_queue?vapi_call_id=eq.${encodeURIComponent(callId)}&select=client_name,context,purpose&limit=1`,
+      { headers: { apikey: key, Authorization: `Bearer ${key}` } });
+    const rows = r.ok ? await r.json().catch(() => []) : [];
+    return rows?.[0] || null;
+  } catch { return null; }
+}
+
 // Queues the given message indexes (1-3) at 0h / 24h / 48h. Returns null when
 // a Vapi retry of the same report already started a drip for this call.
-async function queueDrip({ to, callId, name, indexes }) {
+async function queueDrip({ to, callId, name, indexes, texts = null }) {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!key) throw new Error('Server not configured');
   const headers = { 'Content-Type': 'application/json', apikey: key, Authorization: `Bearer ${key}` };
@@ -373,7 +387,7 @@ async function queueDrip({ to, callId, name, indexes }) {
     if (rows?.length) return null;
   }
 
-  const msgs = dripMessages(name);
+  const msgs = texts || dripMessages(name);
   const now = Date.now();
   const at = i => new Date(now + (i - 1) * 24 * 3600e3).toISOString();
   const ins = await fetch(table, {
@@ -412,14 +426,14 @@ async function findBlacklistedClient(phone) {
 // Outbound: message 1 now, messages 2 and 3 queued for 24h and 48h. With
 // sms_outbound_enabled off, message 1 is skipped but 2 and 3 are still queued
 // (the sender script re-checks the setting before each send).
-async function startDrip({ to, callId, name, secret, missed = false }) {
-  const q = await queueDrip({ to, callId, name, indexes: [2, 3] });
+async function startDrip({ to, callId, name, secret, missed = false, texts = null }) {
+  const q = await queueDrip({ to, callId, name, indexes: [2, 3], texts });
   if (!q) return { skipped: 'drip already started for this call' };
 
   const enabled = String(await getSetting('sms_outbound_enabled') || 'false').toLowerCase() === 'true';
   if (!enabled) return { queued: 2, message1: 'skipped, sms_outbound_enabled is false' };
 
-  const [m1] = dripMessages(name, missed);
+  const [m1] = texts || dripMessages(name, missed);
   const sent = await sendTwilioSms({ to, body: m1 });
   // Logged only after a successful handoff to Twilio.
   try {
@@ -602,17 +616,24 @@ export default async function handler(req, res) {
   // The kickoff text is for new inbound leads only. An outbound call that
   // filed no estimate gets the 3-message drip instead.
   if (outbound) {
-    const decision = shouldQueueDrip(params?.message || params || {});
-    console.log('[vapi-call-ended] drip decision', { to, callId, drip: decision.drip, reason: decision.reason });
-    if (!decision.drip) {
-      return json(res, 200, { ok: true, skipped: `outbound call: no drip (${decision.reason})` });
+    const message = params?.message || params || {};
+    const decision = shouldQueueDrip(message);
+    // v1.91.0: what really happened on the call, read from the transcript as
+    // well as Vapi's reason. A voicemail greeting used to count as the
+    // customer talking, and Jay got "Sorry we got cut off" (2026-12-07).
+    const outcome = callOutcome(message);
+    const blocked = decision.reason === 'estimate_filed' || decision.reason === 'customer_opted_out';
+    const drip = !blocked && (decision.drip || outcome === 'voicemail' || outcome === 'no_answer');
+    console.log('[vapi-call-ended] drip decision', { to, callId, drip, reason: decision.reason, outcome });
+    if (!drip) {
+      return json(res, 200, { ok: true, skipped: `outbound call: no drip (${decision.reason})`, outcome });
     }
     try {
-      const drip = await startDrip({
-        to, callId, name: extractCustomerName(params), secret: expected,
-        missed: decision.reason === 'voicemail_or_no_answer',
-      });
-      return json(res, 200, { ok: true, drip, drip_reason: decision.reason });
+      const queued = await callQueueRow(callId);
+      const name = queued?.client_name || extractCustomerName(params);
+      const texts = followUpTexts({ name, topic: topicFromContext(queued?.context), outcome });
+      const sent = await startDrip({ to, callId, name, secret: expected, texts });
+      return json(res, 200, { ok: true, drip: sent, drip_reason: decision.reason, outcome });
     } catch (e) {
       console.error('[vapi-call-ended] drip failed:', e.message || e);
       // 200 on purpose, same reason as below: a Vapi retry would re-send.

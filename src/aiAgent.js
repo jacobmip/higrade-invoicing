@@ -705,27 +705,33 @@ async function placeCall(input, ctx) {
   const r = await queueLisaCall({
     phone: input.phone, name: input.name, about: input.about, context: input.context,
     invoiceId: id && ctx.getData().invoices.some(i => i.id === id) ? id : null,
+    when: input.when, topic: input.topic,
   });
   if (r.duplicate) {
     return { ok: true, queued: true, dialing: false, call_id: r.id, note: r.text };
   }
   // Extract the token from the approval link and dial immediately.
+  // The server decides when it dials: now only inside calling hours and
+  // when its time has come (api/approve-call.js, v1.91.0).
   let dialing = false;
   let vapiCallId = null;
+  let approval = null;
   try {
     const token = r.approvalLink ? new URL(r.approvalLink).searchParams.get('token') : null;
     if (token) {
-      const approval = await approveLisaCall({ callToken: token });
+      approval = await approveLisaCall({ callToken: token });
       dialing = approval.dialing === true;
       vapiCallId = approval.vapiCallId || null;
     }
   } catch (e) {
-    console.warn('[placeCall] auto-dial failed, call is queued:', e.message || e);
+    console.warn('[placeCall] approval failed, call is queued:', e.message || e);
   }
-  const note = dialing
-    ? `Dialing ${input.name || input.phone} now.`
-    : `Call queued for ${input.name || input.phone}. It will dial when the runner picks it up.`;
-  return { ok: true, queued: true, dialing, call_id: r.id, vapiCallId, note };
+  const who = input.name || input.phone;
+  const note = dialing ? `Dialing ${who} now.`
+    : approval?.scheduledLabel
+      ? `Call to ${who} is set for ${approval.scheduledLabel} Hawaii time${approval.reason === 'outbound calls are switched off' ? ', but outbound calls are switched off right now, so it will wait until they are turned on' : ''}.`
+      : `Call to ${who} is queued but not approved yet.`;
+  return { ok: true, queued: true, dialing, call_id: r.id, vapiCallId, scheduled_for: approval?.scheduledFor || null, note };
 }
 
 // The contractor's IVR check-in line. No confirm step: Jake saying "call to

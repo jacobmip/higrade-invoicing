@@ -25,6 +25,8 @@
 
 export const config = { runtime: 'edge' };
 
+import { parseHours, inCallingHours, nextCallingOpen, hawaiiLabel } from './_lib/call-followup.js';
+
 const SUPABASE_URL = process.env.SUPABASE_URL || 'https://cwhgcxxszyvevjpbnnkc.supabase.co';
 const SERVICE = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const ANON_KEY = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY;
@@ -32,7 +34,7 @@ const ANON_KEY = process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON
 const VAPI_ASSISTANT_ID = process.env.VAPI_OUTBOUND_ASSISTANT_ID || 'ebd3867d-6226-403d-8a0b-60ba41357159';
 const VAPI_PHONE_NUMBER_ID = process.env.VAPI_OUTBOUND_PHONE_NUMBER_ID || '8bba3841-c1bc-4cf9-847f-2e07377fbd73';
 const TOKEN_RE = /^[A-Za-z0-9_-]{10,64}$/;
-const COLS = 'id,phone,client_name,purpose,context,invoice_id,status,approval,approval_asked_at';
+const COLS = 'id,phone,client_name,purpose,context,invoice_id,status,approval,approval_asked_at,scheduled_for';
 
 const out = (status, obj) => new Response(JSON.stringify(obj), {
   status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
@@ -79,6 +81,14 @@ async function checkAdminSession(token) {
     const rows = await pr.json().catch(() => []);
     return rows?.[0]?.role === 'admin';
   } catch { return false; }
+}
+
+async function setting(key) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/settings?key=eq.${encodeURIComponent(key)}&select=value&limit=1`,
+    { headers: { apikey: SERVICE, Authorization: `Bearer ${SERVICE}` } });
+  if (!r.ok) return null;
+  const rows = await r.json().catch(() => []);
+  return rows?.[0]?.value ?? null;
 }
 
 // Fetch the Vapi private key: env var first, then settings table.
@@ -188,6 +198,30 @@ export default async function handler(req) {
     const isAdmin = await checkAdminSession(sessionToken);
     if (!isAdmin) return out(403, { ok: false, error: 'admin_only' });
     if (row.status !== 'queued') return out(409, { ok: false, error: 'call_not_queued', callId: row.id });
+    // v1.91.0: Jake's yes is an approval, not a licence to dial at 11 PM
+    // (2026-12-07, Jay). Dial now only when calls are switched on, it is
+    // inside calling hours (settings.outbound_call_hours, default 8-19 HST)
+    // and the call's own time has come. Otherwise it stays queued as approved
+    // and AI-OS outbound_call.py dials it when it is due and inside hours.
+    const now = new Date();
+    const enabled = String(await setting('outbound_calls_enabled') || 'false').toLowerCase() === 'true';
+    const hours = parseHours(await setting('outbound_call_hours'));
+    let when = row.scheduled_for ? new Date(row.scheduled_for) : now;
+    if (!(when > now) || isNaN(when)) when = now;
+    if (!inCallingHours(when, hours)) when = nextCallingOpen(when, hours);
+    const later = when.getTime() - now.getTime() > 60e3;
+    if (later || !enabled) {
+      const upd = await rest(`?id=eq.${row.id}&status=eq.queued`, {
+        method: 'PATCH', headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ approval: 'approved', scheduled_for: when.toISOString() }),
+      });
+      if (!upd.ok) return out(502, { ok: false, error: 'write_failed', status: upd.status });
+      return out(200, {
+        ok: true, callId: row.id, approval: 'approved', dialing: false,
+        scheduledFor: when.toISOString(), scheduledLabel: hawaiiLabel(when),
+        reason: !enabled ? 'outbound calls are switched off' : later ? 'scheduled' : null,
+      });
+    }
     const vapiCallId = await dialNow(row);
     return out(200, { ok: true, callId: row.id, approval: 'approved', dialing: true, vapiCallId });
   }

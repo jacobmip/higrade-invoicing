@@ -52,12 +52,15 @@ export async function sendLisaYelp({ leadId, message, name }) {
   return { ...out, text: `Sent on Yelp${name ? ` to ${name}` : ''}. It shows in the Yelp tab and Lisa reads it.` };
 }
 
-export async function queueLisaCall({ phone, name, about, context, invoiceId }) {
+export async function queueLisaCall({ phone, name, about, context, invoiceId, when, topic }) {
   const p = String(phone || '').trim();
   const reason = String(about || '').trim();
   if (digits(p).length < 10) throw new Error('A phone number is needed to place a call.');
   if (!reason) throw new Error('Say why Lisa is calling.');
-  const out = await post({ op: 'place_call', phone: p, name, about: reason, context, invoice_id: invoiceId });
+  // The topic rides in context for the after-call text (api/_lib/call-followup.js).
+  const t = String(topic || '').trim().replace(/[.!?]+$/, '').slice(0, 80);
+  const ctx = [String(context || '').trim(), t ? `Follow-up text topic: ${t}` : ''].filter(Boolean).join('\n') || undefined;
+  const out = await post({ op: 'place_call', phone: p, name, about: reason, context: ctx, invoice_id: invoiceId, when: when || undefined });
   const who = name ? `${name} at ${p}` : p;
   let text = `Call queued for ${who}. Lisa will dial once the runner gets Jake's approval.`;
   if (out.duplicate) text = `That call to ${who} is already queued (#${out.id}). Nothing new was added.`;

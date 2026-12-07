@@ -1,5 +1,11 @@
 # HI Grade Invoicing — Changelog
 
+## v1.91.0 — 2026-12-07
+
+- **Calls no longer go out at night.** Saying yes to a call in the app chat used to dial on the spot, with no calling-hours or on/off check (Jay was called at 11 PM on 2026-12-07). `api/approve-call.js` now dials only when outbound calls are switched on, it is inside `settings.outbound_call_hours` (default 8 AM to 7 PM Hawaii) and the call's time has come. Otherwise the call is stored approved with its `scheduled_for`, and AI-OS `outbound_call.py` dials it when it is due.
+- **Lisa can schedule a call.** The header AI's `place_call` takes `when` (Hawaii YYYY-MM-DDTHH:MM; "tomorrow morning" means 9:00) and a `topic` for the follow-up text. She confirms the time with Jake and reports when it will dial.
+- **Follow-up text after an outbound call fits what happened** (`api/_lib/call-followup.js`). A voicemail greeting is recognised from the transcript, not only from Vapi's ended reason, so a voicemail gets "I just left you a voicemail about your water heater estimate" instead of "Sorry we got cut off". A missed call says she tried calling, a real conversation thanks them and invites a time, and "our call dropped" is used only when the line failed mid-conversation. All three drip texts name what the call was about and greet by first name. Test: `test/call-followup.test.mjs`.
+
 ## v1.90.0 — 2026-12-07
 
 - The app's AI assistant is now Lisa: the same Lisa who answers the phone, texts, replies on Yelp, makes calls, books visits and sends follow-ups. The header reads LISA. With Jake she speaks in the first person about her own customer conversations ("I texted Dan Tuesday"), reading client_history, yelp_threads and get_messages before answering, and talks to him plainly (no Aloha, no sign-off). Every text, Yelp message or call reason she drafts follows her customer rules from `api/_lib/lisa-soul.js`, the one copy text, Yelp and phone Lisa read, so they sound like her. Pricing, tools and the tap-to-send drafts are unchanged.
