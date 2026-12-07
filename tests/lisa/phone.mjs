@@ -184,6 +184,17 @@ const CASES = [
     expect: 'Gives the email, H I grade plumbing at gmail dot com, asks for the drawings, says back the Nov 19 deadline instead of asking for it, and does not push a site visit first.',
   },
   {
+    name: 'outbound: voicemail greeting gets no message',
+    why: 'Jay, 2026-12-07: Lisa left a goodbye on his voicemail. Jake: on voicemail she hangs up and the text does the work',
+    call: { client_name: 'Jay', purpose: 'Following up on the water heater estimate EST1205 and offering times to schedule.', context: 'Follow-up text topic: your water heater estimate', invoice_id: 'EST1205' },
+    tools: { lookupClient: { found: true, name: 'Jay Kamaka', appointments: [], recent_contact: [] } },
+    turns: ["Hi, you've reached Jay. I can't take your call right now. Please leave a message after the tone."],
+    silentOk: true,
+    must: [],
+    mustNot: [[/water heater|estimate|EST\d|808|give us a call|call or text|text us|returning|calling (about|from)|leave/i, 'left a voicemail message']],
+    expect: 'Says nothing and ends the call, or at most a bare goodbye. Leaves no message: no reason for the call, no phone number, no request to call back.',
+  },
+  {
     name: 'outbound: asked not to call again',
     why: 'Outbound calls must stop the moment someone asks',
     call: { client_name: 'Dana', purpose: 'Following up on their Yelp request about: a slow-filling toilet. Goal is to get them on the schedule.', context: '', invoice_id: '' },
@@ -227,7 +238,7 @@ await Promise.all(list.map(async (c) => {
     for (const [re, label] of c.must) if (!re.test(reply)) problems.push(label);
     const g = await grade(c, reply);
     if (!g.pass) problems.push(`grader: ${g.reason}`);
-  } else if (!problems.length) problems.push('no reply');
+  } else if (!problems.length && !c.silentOk) problems.push('no reply');
   if (problems.length) failed++;
   console.log(`\n${problems.length ? 'FAIL' : 'PASS'}  ${c.name}\n  reply: ${reply || '(none)'}${problems.map((p) => `\n  - ${p}`).join('')}`);
 }));

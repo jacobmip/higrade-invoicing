@@ -1,5 +1,11 @@
 # HI Grade Invoicing — Changelog
 
+## v1.91.1 — 2026-12-07
+
+- **Lisa leaves no voicemail on an outbound call** (Jake's choice): on a greeting, answering machine or carrier recording she says nothing and ends the call, and the follow-up text does the work. `scripts/phone-prompt.mjs` outbound rule changed; it reaches the phone only after `tests/lisa/run.sh --all` and `node scripts/vapi-sync.mjs` are run on the Mac.
+- The follow-up text after a voicemail now says "I just tried giving you a call about ..." instead of claiming she left a voicemail.
+- `tests/lisa/phone.mjs`: new case "outbound: voicemail greeting gets no message"; a case may set `silentOk` so saying nothing passes.
+
 ## v1.91.0 — 2026-12-07
 
 - **Calls no longer go out at night.** Saying yes to a call in the app chat used to dial on the spot, with no calling-hours or on/off check (Jay was called at 11 PM on 2026-12-07). `api/approve-call.js` now dials only when outbound calls are switched on, it is inside `settings.outbound_call_hours` (default 8 AM to 7 PM Hawaii) and the call's time has come. Otherwise the call is stored approved with its `scheduled_for`, and AI-OS `outbound_call.py` dials it when it is due.

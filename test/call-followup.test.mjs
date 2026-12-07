@@ -17,7 +17,8 @@ test('Jay, 2026-12-07: a voicemail greeting Lisa hung up on is a voicemail, not 
   const m = call('assistant-ended-call', ["Hi, you've reached Jay. I can't take your call right now, please leave a message after the tone."]);
   assert.equal(callOutcome(m), 'voicemail');
   const [first, second, third] = followUpTexts({ name: 'Jay Kamaka', topic: 'your water heater estimate', outcome: 'voicemail' });
-  assert.match(first, /^Aloha Jay, this is Lisa from HI Grade Plumbing\. I just left you a voicemail about your water heater estimate\./);
+  assert.match(first, /^Aloha Jay, this is Lisa from HI Grade Plumbing\. I just tried giving you a call about your water heater estimate\./);
+  assert.doesNotMatch(first, /voicemail/i); // she hangs up without leaving one
   assert.doesNotMatch(first + second + third, /cut off|dropped/i);
   assert.match(second, /about your water heater estimate/);
   for (const t of [first, second, third]) assert.match(t, /Reply STOP to opt out\.$/);

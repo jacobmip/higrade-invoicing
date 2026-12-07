@@ -82,7 +82,9 @@ export function followUpTexts({ name, topic, outcome }) {
   const about = topic ? ` about ${topic}` : '';
   const stop = ' Reply STOP to opt out.';
   const first = {
-    voicemail: `${hi}, this is Lisa from HI Grade Plumbing. I just left you a voicemail${about}. Whenever it's convenient, text me back here or call ${PHONE}. Mahalo!${stop}`,
+    // Lisa hangs up on voicemail without a message (Jake, 2026-12-07), so the
+    // text must not claim she left one.
+    voicemail: `${hi}, this is Lisa from HI Grade Plumbing. I just tried giving you a call${about}. Whenever it's convenient, text me back here or call ${PHONE}. Mahalo!${stop}`,
     no_answer: `${hi}, this is Lisa from HI Grade Plumbing. I just tried giving you a call${about}. Whenever it's convenient, text me back here or call ${PHONE}. Mahalo!${stop}`,
     dropped: `${hi}, this is Lisa from HI Grade Plumbing. Sorry, our call dropped${about ? ` while we were talking${about}` : ''}. Text me back here or call ${PHONE} and we can pick up where we left off. Mahalo!${stop}`,
     talked: `${hi}, this is Lisa from HI Grade Plumbing. Mahalo for talking with me${about ? ` just now${about}` : ''}. When you're ready, reply here with a day and time that works and I'll get you on the schedule, or call ${PHONE}.${stop}`,
