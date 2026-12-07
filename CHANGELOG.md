@@ -1,5 +1,10 @@
 # HI Grade Invoicing — Changelog
 
+## v1.90.0 — 2026-12-07
+
+- The app's AI assistant is now Lisa: the same Lisa who answers the phone, texts, replies on Yelp, makes calls, books visits and sends follow-ups. The header reads LISA. With Jake she speaks in the first person about her own customer conversations ("I texted Dan Tuesday"), reading client_history, yelp_threads and get_messages before answering, and talks to him plainly (no Aloha, no sign-off). Every text, Yelp message or call reason she drafts follows her customer rules from `api/_lib/lisa-soul.js`, the one copy text, Yelp and phone Lisa read, so they sound like her. Pricing, tools and the tap-to-send drafts are unchanged.
+- The `place_call` tool description said it waits for approval; the code dials right away after Jake's yes in chat. The description now matches.
+
 ## v1.89.0 — 2026-11-25
 
 - **Faster startup — invoice load now filters by recency and status.** The app was loading all 949 invoices at startup; with 2,264 invoice items and 593 payments also loading in parallel, initial load time had grown to 5–10 seconds on mobile as the archive grew. The invoice query now loads only documents from the last 365 days plus any that are still open/unpaid regardless of age (outstanding, net30, partial, sent, approved). This cuts the initial invoice payload from ~949 rows to ~400, with no loss of active data. Old paid invoices are still accessible via direct navigation and search; they just no longer delay app startup.

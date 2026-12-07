@@ -723,7 +723,7 @@ async function placeCall(input, ctx) {
     console.warn('[placeCall] auto-dial failed, call is queued:', e.message || e);
   }
   const note = dialing
-    ? `Lisa is dialing ${input.name || input.phone} now.`
+    ? `Dialing ${input.name || input.phone} now.`
     : `Call queued for ${input.name || input.phone}. It will dial when the runner picks it up.`;
   return { ok: true, queued: true, dialing, call_id: r.id, vapiCallId, note };
 }
