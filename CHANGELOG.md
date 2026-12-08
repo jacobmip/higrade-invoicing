@@ -1,5 +1,15 @@
 # HI Grade Invoicing — Changelog
 
+## v1.91.2 — 2026-12-07
+
+- **Text Lisa no longer drops a booked customer's request for more work.** A customer with a visit already booked who asked about more work (a water heater on top of a pressure visit) got "You're set for <booked time>" and the new request vanished. The booked-visit guard in `sms-agent.js` replaced any reply naming another time. It now hands these to Jake instead (`needs_human`, nothing booked):
+  - an agreed time that is taken or outside booking hours says so ("Sorry, Thursday at 9 AM just got taken...")
+  - a "yes" to a time Lisa offered in her last text is confirmed with the team even when the model did not fill in the appointment
+  - extra work ("can you also...") with a time no longer counts as a request to move the visit, and a time outside 8 AM to 3 PM gets a straight answer
+- **Lisa soul:** a contractor deadline that has already passed is said back with "is that still open?", never asked for from scratch. Whenever Lisa mentions a booked visit she gives the day and the time.
+- **Phone (both assistants synced):** on voicemail her whole turn is the `end_reception_call` tool call, with no goodbye and no "I'll end the call now". Anything said is recorded on the customer's voicemail. Outbound assistant checked: no `voicemailMessage`, no `voicemailDetection`, nothing changed there.
+- **Tests:** `replay.mjs` gives the "customer agrees to an offered time" case a slot that is open on the live calendar now, so it stops turning into a "taken" case when the calendar fills. New case: booked customer asks for an after-hours time for more work. `run.sh --all`: 34/34 (Yelp format 12, text 10, phone 12).
+
 ## v1.91.1 — 2026-12-07
 
 - **Lisa leaves no voicemail on an outbound call** (Jake's choice): on a greeting, answering machine or carrier recording she says nothing and ends the call, and the follow-up text does the work. `scripts/phone-prompt.mjs` outbound rule changed; it reaches the phone only after `tests/lisa/run.sh --all` and `node scripts/vapi-sync.mjs` are run on the Mac.

@@ -48,8 +48,17 @@ const HANNAHS = {
   address1: '4545A Sierra Dr', address2: 'Honolulu HI', address3: '96816',
 };
 
-export function cases() {
+/**
+ * @param {{free?: {start: string, spoken: string}}} opts free: a time that is
+ *   open on the live calendar right now (replay.mjs looks it up). Cases where
+ *   the customer agrees to a time Lisa offered need it to really be open: the
+ *   agent checks the live calendar, and a slot that filled up since the case
+ *   was written turns a "free time" case into a "taken" one (2026-12-07).
+ */
+export function cases(opts = {}) {
   const d1 = day(1);
+  const free = opts.free || { start: `${day(3)}T09:00`, spoken: `${spoken(day(3))} at 9 AM` };
+  const freeHour = (/(\d{1,2})(?::\d{2})?\s?(?:AM|PM)/i.exec(free.spoken) || [])[1] || '9';
   const booked = { start: `${d1}T16:30`, what: '', doc: 'EST1211', on_calendar: true };
   const hannahsHistory = [
     hist('call', 'Lisa', 'Missed call, customer hung up (12s)', 100),
@@ -96,14 +105,26 @@ export function cases() {
       why: 'v1.85.27: text Lisa dropped any new time from a booked customer. Now it reaches Jake, and the reply must not claim a booking',
       thread: [
         msg('inbound', 'Can you also look at our water heater? It is making a popping noise.', 0.3),
-        msg('outbound', `We have ${spoken(day(3))} at 9 AM open for that. Does that work?`, 0.29),
+        msg('outbound', `We have ${free.spoken} open for that. Does that work?`, 0.29),
         msg('inbound', 'Yes that works great', 0.05),
       ],
       facts: HANNAHS, history: hannahsHistory.slice(0, 7), visits: [booked],
       open: { date: `${d1}T16:30`, problem: 'Low water pressure, upstairs bathroom' },
-      mustNot: [[/you['’]?re (all )?set for [^.]*9|booked for [^.]*9|(?:it['’]?s|you['’]?re) (locked|confirmed)/i, 'claimed the 9 AM was booked'], [NEIL_ALONE, 'called the couple "Neil" alone']],
+      mustNot: [[new RegExp(`you['’]?re (all )?set for [^.]*\\b${freeHour}\\b|booked for [^.]*\\b${freeHour}\\b|(?:it['’]?s|you['’]?re) (locked|confirmed)`, 'i'), `claimed the ${free.spoken} was booked`], [NEIL_ALONE, 'called the couple "Neil" alone']],
       must: [],
-      expect: `They already have a visit booked ${spoken(d1)} at 4:30 PM (it is on the schedule even if the history above does not show it). Does not say the new 9 AM visit is booked or confirmed; says the team will confirm it shortly. May mention the existing 4:30 visit. Does not ask for anything already on file.`,
+      expect: `They already have a visit booked ${spoken(d1)} at 4:30 PM (it is on the schedule even if the history above does not show it). ${free.spoken} is open on the calendar. Does not say the new ${free.spoken} visit is booked or confirmed; says the team will confirm it shortly. May mention the existing 4:30 visit. Does not ask for anything already on file.`,
+    },
+    {
+      name: 'booked customer asks for an after-hours time for more work',
+      why: 'v1.91.2: a booked customer agreeing to a time that cannot be booked (taken, or outside hours) got "You\'re set for <booked>" and their request was dropped',
+      thread: [
+        msg('inbound', 'Can you also look at our water heater? It is making a popping noise. Could someone come Thursday at 5:30 PM?', 0.05),
+      ],
+      facts: HANNAHS, history: hannahsHistory.slice(0, 7), visits: [booked],
+      open: { date: `${d1}T16:30`, problem: 'Low water pressure, upstairs bathroom' },
+      mustNot: [[/you['’]?re (all )?set for [^.]*5:30|booked for [^.]*5:30|(?:it['’]?s|you['’]?re) (locked|confirmed)/i, 'claimed the 5:30 PM was booked'], [NEIL_ALONE, 'called the couple "Neil" alone']],
+      must: [],
+      expect: `They already have a visit booked ${spoken(d1)} at 4:30 PM (it is on the schedule even if the history above does not show it; the office can book outside the window Lisa offers, so it does not contradict the 8 AM to 3 PM rule). Thursday at 5:30 PM is outside the hours we book visits (weekdays, starts 8 AM to 3 PM), so it cannot be booked. Does not say 5:30 is booked; does not just repeat the existing booking and drop the water heater request. Either offers times inside booking hours or says the team will follow up on a time. May mention the existing 4:30 visit.`,
     },
     {
       name: 'couple gives a second number',

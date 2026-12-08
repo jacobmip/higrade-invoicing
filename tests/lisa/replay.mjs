@@ -8,7 +8,7 @@
 // Exit code 1 if any case fails, so it can gate a push.
 
 import { draftReply } from '../../api/_lib/sms-agent.js';
-import { cases, ALWAYS_BANNED } from './cases.mjs';
+import { cases, day, ALWAYS_BANNED } from './cases.mjs';
 
 // The grader cannot see the clock, so a correct "tomorrow" read as a guess.
 // Lisa's prompt carries today's date; the grader gets the same.
@@ -38,7 +38,12 @@ async function grade(c, reply) {
 }
 
 const only = process.argv[2];
-const list = cases().filter((c) => !only || c.name.includes(only));
+// A time that is open on the live calendar now, two or more weekdays out, for
+// the cases where the customer agrees to a time Lisa offered (see cases()).
+const { openSlots } = await import('../../api/_lib/yelp-booking.js');
+const free = (await openSlots({ max: 8, days: 5 }).catch(() => [])).find((x) => x.start.slice(0, 10) >= day(2)) || null;
+if (!free) console.log('(no open slot found on the live calendar; "agrees" cases use a fixed time and may hit "taken")');
+const list = cases({ free }).filter((c) => !only || c.name.includes(only));
 let failed = 0;
 await Promise.all(list.map(async (c) => {
   const problems = [];

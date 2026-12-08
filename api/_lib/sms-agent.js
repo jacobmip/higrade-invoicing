@@ -289,6 +289,10 @@ function parseJson(text) {
  */
 // testRows: a made-up thread for dry runs (nothing is sent from draftReply).
 // A text asking to move a booked visit.
+// WANTS_CHANGE without its clock-time part: words that mean move the visit.
+const MOVE_WORDS = /\b(later|earlier|move|change|reschedul\w*|push (it )?back|instead|another (day|time)|different (day|time)|can'?t make|any ?way)\b/i;
+// Words that add work to a booked visit rather than move it.
+const ADDS_WORK = /\b(also|too|as well|while (you'?re|you are) (here|there|at it|out))\b/i;
 export const WANTS_CHANGE = /\b(later|earlier|move|change|reschedul\w*|push (it )?back|instead|another (day|time)|different (day|time)|can'?t make|any ?way)\b|\b\d{1,2}(:\d{2})?\s?(am|pm)\b|\bat \d{1,2}\b/i;
 
 export async function draftReply({ phone, clientName, clientId = null, hasOpenEstimate, openEstimateDate, openEstimateProblem, openEstimateUrgency, testRows = null, testHistory = null, testVisits = null }) {
@@ -438,7 +442,12 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
       .filter((x) => x.start !== String(t).slice(0, 16)).slice(0, 2);
     return alt.length ? `${lead} We do have ${alt.map((x) => x.spoken).join(' or ')} open. Which works for you?` : `${lead} What other day works for you?`;
   };
+  // A time they agreed to that could not be booked (taken, or outside hours).
+  // Read by the booked-visit guard below, which would otherwise see the
+  // alternative times and replace the whole reply.
+  let unbookable = null;
   if (out.appointment && !inBusinessHours(out.appointment)) {
+    unbookable = { at: out.appointment, why: 'is outside the hours we book visits' };
     out.reply = await altText(out.appointment, 'We book visits on weekdays between 8 AM and 3 PM.');
     out.appointment = '';
     out.ready_to_file = false;
@@ -455,6 +464,7 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
       const nextDay = nextSlot ? nextSlot.split(' at ')[0] : null;
       const sameDay = blockedDay && nextDay && blockedDay === nextDay;
       const busyAt = out.appointment;
+      unbookable = { at: busyAt, why: 'just got taken' };
       out.appointment = '';
       void nextSlot; void sameDay; void blockedDay;
       // Alternatives from openSlots (the 8 AM to 3 PM window), same as Yelp.
@@ -485,13 +495,54 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
       out.note = `Already booked ${booked}. They agreed to ${extra} too. Second visit or a move? Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
       out.appointment = '';
       out.ready_to_file = false;
+    } else if (unbookable) {
+      // They agreed to another time for more work, and it cannot be booked.
+      // The replace below used to answer "You're set for <booked>", which
+      // dropped their request (replay, 2026-12-07: a water heater visit on top
+      // of a booked one, the agreed time was taken). Same hand-off as a free
+      // extra time: nothing booked, they hear why, Jake decides.
+      const extra = speakSlot(String(unbookable.at).slice(0, 16));
+      console.log('[sms-agent] booked customer agreed an unbookable time, handed to Jake', extra, unbookable.why, booked);
+      out.appointment = '';
+      out.reply = `Sorry, ${extra} ${unbookable.why}. You're still on the schedule for ${booked}, so let me check with the team on a time for this and I'll get right back to you.`;
+      out.needs_human = true;
+      out.note = `Already booked ${booked}. They agreed to ${extra} too, but it ${unbookable.why}. Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
+      out.ready_to_file = false;
     } else if (said.some((x) => x !== bookedTime)) {
       console.log('[sms-agent] reply named a time other than the booked visit, replaced', said, booked);
       out.appointment = '';
       // A customer asking to change it must never get "let me know if you need
       // to change it" back. Alana (2026-11-17) asked three times for 4 PM, past
       // the 3 PM start window Lisa may book, and got that line every time.
-      if (WANTS_CHANGE.test(lastIn)) {
+      // More work on top of the booked visit ("can you also look at the water
+      // heater, Thursday at 5:30?") is not a move, though WANTS_CHANGE counts
+      // any clock time as one. Replay, 2026-12-07: it got "check with the tech
+      // about changing that" and the water heater was dropped.
+      // A "yes" to a time Lisa offered in her last text is not an invented time,
+      // even when the model did not fill in appointment (replay, 2026-12-07:
+      // "Yes that works great" to Wednesday at 8 AM came back as "You're set
+      // for Tuesday at 4:30 PM"). Same hand-off as an agreed extra time.
+      const lastOut = String([...rows].reverse().find((r) => r.direction === 'outbound')?.body || '');
+      const offered = (/\b(?:(?:mon|tues|wednes|thurs|fri|satur|sun)day,? )?(?:at )?\d{1,2}(?::\d{2})?\s?(?:AM|PM)\b/i.exec(lastOut) || [])[0] || '';
+      const offeredTime = offered ? (/\d{1,2}(?::\d{2})?\s?(?:AM|PM)/i.exec(offered) || [''])[0].replace(/\s+/g, '').toLowerCase() : '';
+      const AGREES = /\b(yes|yeah|yep|yup|sure|ok(ay)?|works|sounds good|perfect|great|that'?s fine|let'?s do)\b/i;
+      if (offeredTime && offeredTime !== bookedTime && said.includes(offeredTime) && AGREES.test(lastIn) && !MOVE_WORDS.test(lastIn)) {
+        console.log('[sms-agent] booked customer said yes to an offered time, handed to Jake', offered, booked);
+        out.reply = `Mahalo! You're also on the schedule for ${booked}, so let me confirm ${offered} with the team and I'll get right back to you.`;
+        out.needs_human = true;
+        out.note = `Already booked ${booked}. They said yes to ${offered} too. Second visit or a move? Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
+        out.ready_to_file = false;
+      } else if (ADDS_WORK.test(lastIn) && !MOVE_WORDS.test(lastIn)) {
+        // A time they named outside the booking window gets a straight answer.
+        const asked = /\b(\d{1,2})(?::(\d{2}))?\s?(am|pm)\b/i.exec(lastIn);
+        const mins = asked ? ((Number(asked[1]) % 12) + (/pm/i.test(asked[3]) ? 12 : 0)) * 60 + Number(asked[2] || 0) : null;
+        const outside = mins !== null && (mins < 8 * 60 || mins > 15 * 60);
+        out.reply = outside
+          ? `Sorry, ${asked[0].replace(/\s?(am|pm)$/i, (x) => ` ${x.trim().toUpperCase()}`)} is outside the hours we start visits (8 AM to 3 PM on weekdays). You're on the schedule for ${booked}, so let me check with the team about a time for this and I'll get right back to you.`
+          : `Got it. You're on the schedule for ${booked}, so let me check with the team about adding this and I'll get right back to you.`;
+        out.needs_human = true;
+        out.note = `Already booked ${booked}. They are asking about more work, maybe at another time. Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
+      } else if (WANTS_CHANGE.test(lastIn)) {
         out.reply = `You're on the schedule for ${booked} right now. Let me check with the tech about changing that, and I'll get right back to you.`;
         out.needs_human = true;
         out.note = `Wants to change their ${booked} visit and Lisa could not move it herself. They wrote: "${lastIn.slice(0, 200)}"`;
