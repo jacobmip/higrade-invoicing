@@ -24,7 +24,8 @@ import { fixFiledAddress, splitAddress, clientFieldsFrom } from './address-split
 import { otherChannelsBlock, clientFactsBlock } from './client-history.js';
 import { rpc, getSetting, sendTwilioSms } from './sms.js';
 import { checkAppointment, speakSlot } from './availability-check.js';
-import { openSlots, requestedDates, upcomingVisits, requestChange, inBusinessHours, speakVisit } from './yelp-booking.js';
+import { visitHours, afterHoursFeeLine, afterHoursFeeTold, HOURS_LINE, MOVE_HOURS_LINE, FIRST_START_MIN, LAST_REGULAR_START_MIN, LAST_AFTER_HOURS_START_MIN } from './visit-hours.js';
+import { openSlots, requestedDates, upcomingVisits, requestChange, speakVisit } from './yelp-booking.js';
 import { guardBody, claimsBooking } from './lisa-guards.js';
 import { lisaMoveVisit } from './visit-move.js';
 import { estimateJob, estimatePrompt, estimateNote, PRICE_ASK } from './estimate-agent.js';
@@ -435,7 +436,11 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
     const own = await ownVisits(phone);
     if (own.some((t) => t === out.appointment.slice(0, 16))) out.appointment = '';
   }
-  // Visits start weekdays 8 AM to 3 PM, at least an hour out (lisa-soul).
+  // Hours (./visit-hours.js): regular visits start weekdays 8 AM to 3:30 PM;
+  // after-hours ones up to 7 PM, once they have heard the fee and said yes.
+  const fee = serviceFees(prices).std;
+  const toldFee = afterHoursFeeTold(rows.filter((r) => r.direction === 'outbound').map((r) => r.body), fee);
+  const bookedAlready = !!(hasOpenEstimate && openEstimateDate);
   const altText = async (t, lead) => {
     const day = String(t || '').slice(0, 10);
     const alt = (await openSlots({ prefer: day ? [day] : [] }).catch(() => []))
@@ -446,13 +451,31 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
   // Read by the booked-visit guard below, which would otherwise see the
   // alternative times and replace the whole reply.
   let unbookable = null;
-  if (out.appointment && !inBusinessHours(out.appointment)) {
+  const hours = out.appointment ? visitHours(out.appointment) : null;
+  if (out.appointment && hours === 'after_hours' && !toldFee && !bookedAlready) {
+    // An after-hours time they have not heard the fee for: tell them the fee
+    // and ask, book nothing (Jake, 2026-12-07). Their next yes books it. A
+    // booked customer goes to the guard below instead, which hands it to Jake.
+    const chk = await checkAppointment(out.appointment);
+    if (chk.status === 'free') {
+      out.reply = `${speakSlot(out.appointment)} would be an after-hours visit. ${afterHoursFeeLine(fee)} Want me to book it?`;
+    } else if (chk.status === 'busy') {
+      out.reply = await altText(out.appointment, 'That time is already taken.');
+    } else {
+      out.reply = 'I could not confirm that time just yet. What day and time window is best for a callback from our team to lock it in?';
+    }
+    console.log('[sms-agent] after-hours time, fee not told yet, asked first', out.appointment, chk.status);
+    out.appointment = '';
+    out.ready_to_file = false;
+    delete out.hold;
+  } else if (out.appointment && hours !== 'regular' && hours !== 'after_hours') {
     unbookable = { at: out.appointment, why: 'is outside the hours we book visits' };
-    out.reply = await altText(out.appointment, 'We book visits on weekdays between 8 AM and 3 PM.');
+    out.reply = await altText(out.appointment, HOURS_LINE);
     out.appointment = '';
     out.ready_to_file = false;
     delete out.hold;
   }
+  if (out.appointment && hours === 'after_hours' && toldFee) { out.after_hours = true; out.after_hours_fee = fee; }
   if (out.appointment) {
     const chk = await checkAppointment(out.appointment);
     out.availability = chk.status;
@@ -467,7 +490,7 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
       unbookable = { at: busyAt, why: 'just got taken' };
       out.appointment = '';
       void nextSlot; void sameDay; void blockedDay;
-      // Alternatives from openSlots (the 8 AM to 3 PM window), same as Yelp.
+      // Alternatives from openSlots (regular hours), same as Yelp.
       out.reply = await altText(busyAt, 'That time is already taken.');
       delete out.hold;
     } else if (chk.status === 'error') {
@@ -490,7 +513,11 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
     if (out.appointment) {
       const extra = speakSlot(out.appointment);
       console.log('[sms-agent] booked customer agreed another time, handed to Jake', extra, booked);
-      out.reply = `${extra} works on our end. You're also on the schedule for ${booked}, so let me confirm with the team and I'll get right back to you.`;
+      // An after-hours time they have not heard the fee for gets the fee too.
+      const ahFee = visitHours(out.appointment) === 'after_hours' && !toldFee;
+      out.reply = ahFee
+        ? `${extra} works on our end as an after-hours visit. ${afterHoursFeeLine(fee)} You're also on the schedule for ${booked}, so let me confirm with the team and I'll get right back to you.`
+        : `${extra} works on our end. You're also on the schedule for ${booked}, so let me confirm with the team and I'll get right back to you.`;
       out.needs_human = true;
       out.note = `Already booked ${booked}. They agreed to ${extra} too. Second visit or a move? Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
       out.appointment = '';
@@ -536,10 +563,14 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
         // A time they named outside the booking window gets a straight answer.
         const asked = /\b(\d{1,2})(?::(\d{2}))?\s?(am|pm)\b/i.exec(lastIn);
         const mins = asked ? ((Number(asked[1]) % 12) + (/pm/i.test(asked[3]) ? 12 : 0)) * 60 + Number(asked[2] || 0) : null;
-        const outside = mins !== null && (mins < 8 * 60 || mins > 15 * 60);
+        const outside = mins !== null && (mins < FIRST_START_MIN || mins > LAST_AFTER_HOURS_START_MIN);
+        const evening = mins !== null && !outside && mins > LAST_REGULAR_START_MIN;
+        const said12 = asked ? asked[0].replace(/\s?(am|pm)$/i, (x) => ` ${x.trim().toUpperCase()}`) : '';
         out.reply = outside
-          ? `Sorry, ${asked[0].replace(/\s?(am|pm)$/i, (x) => ` ${x.trim().toUpperCase()}`)} is outside the hours we start visits (8 AM to 3 PM on weekdays). You're on the schedule for ${booked}, so let me check with the team about a time for this and I'll get right back to you.`
-          : `Got it. You're on the schedule for ${booked}, so let me check with the team about adding this and I'll get right back to you.`;
+          ? `Sorry, ${said12} is outside the hours we start visits. ${HOURS_LINE} You're on the schedule for ${booked}, so let me check with the team about a time for this and I'll get right back to you.`
+          : evening
+            ? `${said12} would be an after-hours visit. ${afterHoursFeeLine(fee)} You're on the schedule for ${booked}, so let me check with the team about adding this and I'll get right back to you.`
+            : `Got it. You're on the schedule for ${booked}, so let me check with the team about adding this and I'll get right back to you.`;
         out.needs_human = true;
         out.note = `Already booked ${booked}. They are asking about more work, maybe at another time. Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
       } else if (WANTS_CHANGE.test(lastIn)) {
@@ -739,7 +770,7 @@ export async function autoReply({ phone, body, clientName, clientId, secret, mes
     } else if (newTime) {
       const r = await lisaMoveVisit({ clientId, visitStart: out.visit_start, newTime, who, phone, channel: 'text' });
       out.reschedule = r;
-      if (r.status === 'outside_hours') out.reply = 'We book visits on weekdays between 8 AM and 3 PM. What time in that window works for you?';
+      if (r.status === 'outside_hours') out.reply = `${MOVE_HOURS_LINE} What time in that window works for you?`;
       else if (r.status === 'failed') out.reply = `I'm updating your appointment to ${speakVisit(newTime)} now and will confirm shortly.`;
       else if (r.status === 'busy') out.reply = 'That time is already taken. What other time works for you?';
       else if (r.status === 'check_failed') out.reply = "I couldn't check that time just yet. What day and time window works best for you?";
@@ -883,6 +914,12 @@ export async function autoReply({ phone, body, clientName, clientId, secret, mes
     } catch (e) {
       console.error('[sms-agent] calendar push failed (non-fatal):', e.message || e);
     }
+  }
+
+  // An after-hours visit Lisa booked: Jake hears the terms she quoted.
+  if (out.after_hours && out.appointment && (filed?.estimate_id || out.booked_estimate?.ok)) {
+    await telegramNotify(`After-hours visit booked by text: ${out.name || clientName || phone}, ${speakSlot(out.appointment)} (${filed?.estimate_id || out.estimate_id}). Lisa quoted the $${out.after_hours_fee} after-hours service call, waived if they approve the estimate and we do the work.\n${phone}`)
+      .catch((e) => console.error('[sms-agent] telegram failed:', e.message || e));
   }
 
   // Web / SMS / Yelp leads get an AI ballpark, but only after Jake approves it

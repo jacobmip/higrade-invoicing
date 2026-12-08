@@ -36,9 +36,12 @@ export async function checkAppointment(appointment) {
     if (!res.ok || !json?.ok) return { status: 'error', date, detail: `availability ${res.status}` };
 
     const slots = Array.isArray(json.suggested_free_slots) ? json.suggested_free_slots : [];
+    // After-hours windows (v1.92.0) count as free too. Whether an after-hours
+    // time may be booked is the caller's call (./visit-hours.js), not this one.
+    const evening = Array.isArray(json.after_hours_free_slots) ? json.after_hours_free_slots : [];
     const s = toMin(start);
     // Free only if the visit has a full 90 minutes of room inside one free window.
-    const fits = slots.some((x) => s >= toMin(x.start) && toMin(x.end) - s >= MIN_SLOT_MIN);
+    const fits = [...slots, ...evening].some((x) => s >= toMin(x.start) && toMin(x.end) - s >= MIN_SLOT_MIN);
     if (fits) return { status: 'free', date, slots };
 
     // Next opening: first window starting after the request, else the first of the day.

@@ -16,10 +16,17 @@
 // Busy comes from two places, because the two systems that book are separate:
 //   1. invoices: gcal_date and every entry of visits[] (Lisa's own bookings and
 //      the app's, including ones whose Google event never got created).
-//   2. Google Calendar: the write calendar only (google_credentials.calendar_id,
-//      higradeplumbing@gmail.com), so a job on it that is on no invoice still
-//      blocks. Personal and Work calendars stopped counting in v1.75.0 (Jake:
-//      the apprentice handles jobs while he is busy with other things).
+//   2. Google Calendar: the business calendar (google_credentials.calendar_id,
+//      higradeplumbing@gmail.com) AND every calendar in read_calendar_ids
+//      (Jake's personal and Work calendars), so a job or a personal plan on
+//      any of them blocks. v1.75.0 dropped personal and Work for the
+//      apprentice; v1.92.0 (Jake, 2026-12-07) put them back: "Do the personal
+//      plus work block now, but it'll change in the future when I have another
+//      service tech", one who can run calls on his own. When that happens,
+//      set PERSONAL_CALENDARS_BLOCK to false.
+//      Skipped on every calendar: all-day events, events marked Free (Google
+//      adds flights and hotels from Gmail as Free) and events Jake declined.
+//      Personal events reach Lisa as "Busy", never by their title.
 //
 // FAILS CLOSED. If Google cannot be read the answer is a 502, not a partial
 // list: a partial list that omits the calendar is exactly the silent double
@@ -30,13 +37,20 @@
 // node:crypto, so this does NOT import _lib/gcal.js; the token refresh below is
 // the same logic with fetch only. Keep the two in step.
 
+import { FIRST_START_MIN, LAST_REGULAR_START_MIN, REGULAR_END_MIN, AFTER_HOURS_END_MIN, VISIT_MIN } from './_lib/visit-hours.js';
+
 export const config = { runtime: 'edge' };
 
 const SUPABASE_URL_FALLBACK = 'https://cwhgcxxszyvevjpbnnkc.supabase.co';
 const HST_OFFSET_MIN = -600;          // Hawaii has no daylight saving
-const DAY_START_MIN = 8 * 60;         // 8am
-const DAY_END_MIN = 18 * 60;          // 6pm
-const MIN_SLOT_MIN = 90;
+// Hours (./_lib/visit-hours.js): regular visits start 8 AM to 3:30 PM so they
+// are done by 5; after-hours visits start after 3:30 up to 7 PM.
+const DAY_START_MIN = FIRST_START_MIN;
+const DAY_END_MIN = REGULAR_END_MIN;
+const AH_START_MIN = LAST_REGULAR_START_MIN;
+const AH_END_MIN = AFTER_HOURS_END_MIN;
+const MIN_SLOT_MIN = VISIT_MIN;
+const PERSONAL_CALENDARS_BLOCK = true;
 const DEFAULT_VISIT_MIN = 90;         // when a visit carries no length
 const LEAD_TIME_MIN = 60;             // never offer a slot starting inside the next hour
 
@@ -193,9 +207,10 @@ async function googleToken() {
 async function googleBlocks(date) {
   let { token, cred } = await googleToken();
   if (!cred) cred = (await sbGet('google_credentials?id=eq.google_calendar&select=calendar_id,read_calendar_ids&limit=1'))?.[0];
-  // Only the business calendar (v1.75.0, Jake 2026-11-11): with the apprentice
-  // taking jobs, Jake's personal and Work calendars no longer block a booking.
-  const calendars = [cred?.calendar_id || 'primary'];
+  // The business calendar plus Jake's personal and Work calendars (see header).
+  const write = cred?.calendar_id || 'primary';
+  const reads = PERSONAL_CALENDARS_BLOCK && Array.isArray(cred?.read_calendar_ids) ? cred.read_calendar_ids : [];
+  const calendars = [...new Set([write, ...reads].filter(Boolean))];
 
   // The Hawaii day is 10:00Z to 10:00Z the next day.
   const timeMin = `${date}T10:00:00Z`;
@@ -206,8 +221,15 @@ async function googleBlocks(date) {
     const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events?${q}`, {
       headers: { Authorization: `Bearer ${token}` },
     });
+    // A personal calendar that no longer exists must not stop every booking.
+    // Anything else fails closed (see header), the business calendar always.
+    if ((r.status === 404 || r.status === 410) && calId !== write) {
+      console.warn(`[availability] calendar ${calId} is gone (${r.status}), skipped`);
+      return [];
+    }
     if (!r.ok) throw new Error(`Google Calendar ${calId} answered ${r.status}`);
-    return (await r.json()).items || [];
+    const own = calId === write;
+    return ((await r.json()).items || []).map(ev => ({ ...ev, _private: !own }));
   }));
 
   const blocks = [];
@@ -217,7 +239,8 @@ async function googleBlocks(date) {
     // An event Jake declined does not occupy him.
     const me = (ev.attendees || []).find(a => a.self);
     if (me?.responseStatus === 'declined') continue;
-    const summary = ev.summary || '(no title)';
+    // Lisa may read this; a personal event is only ever "Busy" to her.
+    const summary = ev._private ? 'Busy' : (ev.summary || '(no title)');
     if (!ev.start?.dateTime) { allDay.push(summary); continue; }
     const s = instantToHawaii(ev.start.dateTime);
     const e = instantToHawaii(ev.end?.dateTime || ev.start.dateTime);
@@ -246,18 +269,20 @@ function merge(blocks) {
   return out;
 }
 
-function freeSlots(merged, date) {
-  let from = DAY_START_MIN;
+// Free windows of at least 90 minutes between start and end (minutes of day).
+function freeSlots(merged, date, start = DAY_START_MIN, end = DAY_END_MIN) {
+  let from = start;
   const now = hawaiiNow();
   if (date === now.date) from = Math.max(from, Math.ceil((now.minutes + LEAD_TIME_MIN) / 15) * 15);
   const slots = [];
   let cursor = from;
   for (const b of merged) {
-    if (b.s - cursor >= MIN_SLOT_MIN) slots.push({ s: cursor, e: Math.min(b.s, DAY_END_MIN) });
+    if (b.e <= cursor) continue;
+    if (b.s - cursor >= MIN_SLOT_MIN) slots.push({ s: cursor, e: Math.min(b.s, end) });
     cursor = Math.max(cursor, b.e);
   }
-  if (DAY_END_MIN - cursor >= MIN_SLOT_MIN) slots.push({ s: cursor, e: DAY_END_MIN });
-  return slots.filter(x => x.e - x.s >= MIN_SLOT_MIN && x.s < DAY_END_MIN);
+  if (end - cursor >= MIN_SLOT_MIN) slots.push({ s: cursor, e: end });
+  return slots.filter(x => x.e - x.s >= MIN_SLOT_MIN && x.s < end);
 }
 
 // ─── Handler ────────────────────────────────────────────────────────────────
@@ -302,11 +327,18 @@ export default async function handler(req) {
     const [inv, g] = await Promise.all([invoiceBlocks(date), googleBlocks(date)]);
     const merged = merge([...inv, ...g.blocks]);
     const slots = freeSlots(merged, date);
+    // After-hours openings, weekdays only. Never offered unprompted: only when
+    // the customer asks for an evening time, and only after the fee.
+    const weekday = ![0, 6].includes(new Date(`${date}T00:00:00Z`).getUTCDay());
+    const ahSlots = weekday ? freeSlots(merged, date, AH_START_MIN, AH_END_MIN) : [];
 
     const busy = merged.map(b => ({
       start: `${date}T${hhmm(b.s)}`, end: `${date}T${hhmm(b.e)}`, summary: b.summaries.join(' | '),
     }));
     const suggested = slots.map(x => ({
+      start: `${date}T${hhmm(x.s)}`, end: `${date}T${hhmm(x.e)}`, label: `${label(x.s)} to ${label(x.e)}`,
+    }));
+    const afterHours = ahSlots.map(x => ({
       start: `${date}T${hhmm(x.s)}`, end: `${date}T${hhmm(x.e)}`, label: `${label(x.s)} to ${label(x.e)}`,
     }));
 
@@ -317,10 +349,12 @@ export default async function handler(req) {
       busy,
       all_day_events: g.allDay,
       suggested_free_slots: suggested,
+      after_hours_free_slots: afterHours,
       // Lisa reads this. Customer names stay out of it on purpose.
       guidance: suggested.length
-        ? `Free windows of 90 minutes or more between 8 AM and 6 PM: ${suggested.map(s => s.label).join('; ')}. Offer one of these. Any time outside them is not available. Do not tell the caller what the other appointments are.`
-        : 'No window of 90 minutes or more is free on this date. Tell the caller that day is full and offer a different day.',
+        ? `Free windows for regular visits (start by 3:30 PM, done by 5 PM): ${suggested.map(s => s.label).join('; ')}. Offer one of these. Any time outside them is not available${afterHours.length ? ', except after hours' : ''}. Do not tell the caller what the other appointments are.`
+          + (afterHours.length ? ` After-hours windows, only if they ask for a time after 3:30 PM or daytime does not work, and only after telling them the after-hours fee: ${afterHours.map(s => s.label).join('; ')}. A visit needs 90 minutes, so the last after-hours start is 7 PM.` : '')
+        : `No regular window of 90 minutes or more is free on this date. Tell the caller that day is full and offer a different day.${afterHours.length ? ` After-hours windows, only if they ask for an evening time, and only after telling them the after-hours fee: ${afterHours.map(s => s.label).join('; ')}.` : ''}`,
     });
   } catch (e) {
     console.error('[availability]', e.message);

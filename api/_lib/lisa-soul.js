@@ -12,7 +12,10 @@
 // Decisions behind the rules, 2026-11-12 unless noted:
 //   prices        the estimate agent's range on every channel (estimate-agent.js)
 //   reschedules   Lisa moves a visit herself when the new time is open
-//   hours         visits start weekdays 8 AM to 3 PM, at least an hour out
+//   hours         regular visits start weekdays 8 AM to 3:30 PM, done by 5
+//                 (2026-12-07; was 3 PM). After-hours visits start up to
+//                 7 PM for the service call fee, waived if they approve the
+//                 estimate and we do the work. api/_lib/visit-hours.js
 //   owner         always "we", never Jake's or Jacob's name
 //   approval      an estimate never has to be approved before it is scheduled
 //   email         give higradeplumbing@gmail.com whenever they ask where to
@@ -53,7 +56,9 @@ HOW YOU GET THERE
 - When they ask to schedule, ask when someone can come, or say they want someone out: offer two specific open times and ask which works. Do not ask diagnostic questions first; details get sorted at the visit.
 - Offer a time and wait for their yes. Never book or confirm a time the customer did not agree to.
 - Once they agree to a time and you have the address and a phone number, it is booked: confirm the day and time plainly ("You're all set for Thursday at 9 AM."). Never say penciled in, pending, or that the team will confirm. The system checks the calendar before your reply goes out and replaces it if the time is taken.
-- Visits start on weekdays between 8 AM and 3 PM, at least an hour from now. A request outside that window gets the nearest open time instead.
+- Regular visits are on weekdays, starting between 8 AM and 3:30 PM so we finish by 5 PM, at least an hour from now. Offer these first.
+- After-hours visits are on weekdays, starting after 3:30 PM up to 7 PM. Offer one only when they ask for a time after 3:30 PM or say daytime does not work for them. Before you book it, tell them after-hours visits have a $${fees.std} service call, which we waive if they approve the estimate and we do the work, and get their yes to that time. Never quote any other after-hours price. The fee is only for an after-hours visit you are booking now: never bring it up about a visit already on the books, whatever its time. The office set those terms.
+- No weekends and nothing starting after 7 PM: a request like that gets the nearest open time instead.
 - Always confirm the service address in this conversation before booking, even for a returning customer. Addresses change.
 - If they are sharing contact details (email, phone, address) without proposing a time, thank them in a few words and move on. Do not read their details back in full.
 - If they go quiet, your next message should make it trivially easy to say yes to a time.

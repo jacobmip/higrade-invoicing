@@ -167,8 +167,9 @@ function hawaiiWeek() {
 }
 
 // Jake's open START times for the next week, from /api/availability (the
-// same calendar check Lisa books against). Visits start weekdays 8 AM to 3 PM,
-// at least an hour out, with 90 minutes free. Null when it cannot be read.
+// same calendar check Lisa books against). Regular visits start weekdays 8 AM
+// to 3:30 PM so they are done by 5 (api/_lib/visit-hours.js), at least an hour
+// out, with 90 minutes free. Null when it cannot be read.
 const hm = (t) => Number(t.slice(11, 13)) * 60 + Number(t.slice(14, 16));
 const clock = (m) => { const h = Math.floor(m / 60), mm = m % 60; return `${h % 12 || 12}${mm ? `:${String(mm).padStart(2, '0')}` : ''} ${h < 12 ? 'AM' : 'PM'}`; };
 async function openTimes() {
@@ -193,7 +194,7 @@ async function openTimes() {
       if (!r.ok) throw new Error(String(r.status));
       const j = await r.json();
       const lead = day.date === today ? Math.ceil((nowMin + 60) / 30) * 30 : 0;
-      const windows = (j.suggested_free_slots || []).map((x) => [Math.max(hm(x.start), 8 * 60, lead), Math.min(hm(x.end) - 90, 15 * 60)])
+      const windows = (j.suggested_free_slots || []).map((x) => [Math.max(hm(x.start), 8 * 60, lead), Math.min(hm(x.end) - 90, 15 * 60 + 30)])
         .filter(([a, b]) => a <= b).map(([a, b]) => (a === b ? clock(a) : `${clock(a)} to ${clock(b)}`));
       return `${day.name}${day.date === today ? ' (today)' : ''}: ${windows.length ? `can start ${windows.join(', ')}` : 'FULL, do not offer'}`;
     }));

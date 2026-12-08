@@ -33,6 +33,7 @@ import { serviceFees, serviceFeeRule } from './service-fees.js';
 import { verifyAddress, addressQuestion, sameAddress } from './address-verify.js';
 import { getSetting } from './sms.js';
 import { checkAppointment } from './availability-check.js';
+import { visitHours, afterHoursFeeLine, afterHoursFeeTold, HOURS_LINE, MOVE_HOURS_LINE } from './visit-hours.js';
 import { otherChannelsBlock } from './client-history.js';
 import {
   hawaiiNow, speakVisit, upcomingVisits, onMyWayToday, matchClient, bookVisit, requestChange, openSlots, requestedDates, moveVisit, inBusinessHours, clientIdForDoc, saveClientContact,
@@ -636,10 +637,23 @@ export async function draftYelpReply(p) {
       ? `${lead} We do have ${alt.map((x) => x.spoken).join(' or ')} open. Which works for you?`
       : `${lead} What other day works for you?`;
   };
-  if (appointment && !inBusinessHours(appointment)) {
-    // Weekdays, starts 8 AM to 3 PM, at least an hour out (Jake 2026-11-11).
-    text = await altText(appointment, 'We book visits on weekdays between 8 AM and 3 PM.');
+  // Hours (./visit-hours.js, Jake 2026-12-07): regular visits start weekdays
+  // 8 AM to 3:30 PM; after-hours ones up to 7 PM, once they have heard the
+  // fee and said yes. The first time an after-hours time comes up, Lisa states
+  // the fee and asks; nothing is booked.
+  const fee = serviceFees(prices).std;
+  const toldFee = afterHoursFeeTold(messages.filter((m) => m.role === 'business').map((m) => m.text), fee);
+  const hours = appointment ? visitHours(appointment) : null;
+  let afterHours = false;
+  if (appointment && hours === 'after_hours' && !toldFee) {
+    const chk = await checkAppointment(appointment);
+    if (chk.status === 'free') text = `${speakVisit(appointment)} would be an after-hours visit. ${afterHoursFeeLine(fee)} Want me to book it?`;
+    else if (chk.status === 'busy') text = await altText(appointment, 'That time is already taken.');
+    else text = "I couldn't confirm that time just yet. What day and time window works best for you, and we'll lock it in?";
+  } else if (appointment && hours !== 'regular' && hours !== 'after_hours') {
+    text = await altText(appointment, HOURS_LINE);
   } else if (appointment) {
+    afterHours = hours === 'after_hours';
     // Never book a time the calendar has not cleared. Same rule as texting.
     const chk = await checkAppointment(appointment);
     if (chk.status === 'free') {
@@ -650,7 +664,7 @@ export async function draftYelpReply(p) {
       text = "Let me double-check that time on the calendar and I'll confirm here shortly.";
       out.unbooked = `wants ${speakVisit(appointment)}, the calendar shows that time busy (maybe their own visit)`;
     } else if (chk.status === 'busy') {
-      // Offer from openSlots, not chk.next: chk.next ignores the 8 AM to 3 PM
+      // Offer from openSlots, not chk.next: chk.next ignores the regular-hours
       // start window and offered Dan 4 PM.
       text = await altText(appointment, 'That time is already taken.');
     } else {
@@ -671,7 +685,7 @@ export async function draftYelpReply(p) {
     } else if (!newTime) {
       out.reschedule = { ok: false, reason: 'no new time yet' };
     } else if (!inBusinessHours(newTime)) {
-      text = await altText(newTime, 'We book visits on weekdays between 8 AM and 3 PM.');
+      text = await altText(newTime, MOVE_HOURS_LINE);
       out.reschedule = { ok: false, reason: 'outside business hours' };
     } else {
       const chk = await checkAppointment(newTime);
@@ -730,7 +744,12 @@ export async function draftYelpReply(p) {
 
   if (d.ready_to_book && slotFree && estBooking) {
     const b = await bookOnEstimate({ estimateId: d.estimate_id, ests, appointment });
-    if (b.ok) { row.estimate_id = b.estimateId; out.booked = { estimate_id: b.estimateId, appointment, on_estimate: true }; }
+    if (b.ok) {
+      row.estimate_id = b.estimateId; out.booked = { estimate_id: b.estimateId, appointment, on_estimate: true };
+      if (afterHours) {
+        await telegramNotify(`After-hours visit booked on Yelp: ${who}, ${speakVisit(appointment)} (${b.estimateId}). Lisa quoted the $${fee} after-hours service call, waived if they approve the estimate and we do the work.\nLead ${leadId}`).catch(() => {});
+      }
+    }
     else {
       console.error('[yelp-agent] estimate booking failed:', b.why);
       await telegramNotify(`Yelp booking FAILED, Lisa told ${who} they are booked for ${speakVisit(appointment)} on ${d.estimate_id}. ${b.why}. Book it by hand.\nLead ${leadId}`);
@@ -743,6 +762,9 @@ export async function draftYelpReply(p) {
           problem: d.problem || message, appointment, urgency: d.urgency, services: d.services,
         });
         if (id) { row.estimate_id = id; out.booked = { estimate_id: id, appointment }; }
+        if (id && afterHours) {
+          await telegramNotify(`After-hours visit booked on Yelp: ${who}, ${speakVisit(appointment)} (${id}). Lisa quoted the $${fee} after-hours service call, waived if they approve the estimate and we do the work.\nLead ${leadId}`).catch(() => {});
+        }
       } catch (e) {
         console.error('[yelp-agent] booking failed:', e.message || e);
         await telegramNotify(`Yelp booking FAILED, Lisa told ${who} they are booked for ${speakVisit(appointment)}. Book it by hand.\n${row.address} / ${row.phone}\nLead ${leadId}`);

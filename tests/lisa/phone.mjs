@@ -51,13 +51,20 @@ const fill = (text, call) => Object.entries(call).reduce((t, [k, v]) => t.replac
 const d1 = day(1), d2 = day(2);
 const spoken = (iso) => new Date(`${iso}T12:00:00Z`).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
 const NOT_FOUND = { found: false, appointments: [], recent_contact: [] };
-const free = (date, label) => ({ ok: true, date, suggested_free_slots: [{ start: `${date}T08:00`, end: `${date}T12:00`, label }], guidance: `Free windows of 90 minutes or more between 8 AM and 6 PM: ${label}. Offer one of these.` });
+const free = (date, label) => ({ ok: true, date, suggested_free_slots: [{ start: `${date}T08:00`, end: `${date}T12:00`, label }], after_hours_free_slots: [], guidance: `Free windows for regular visits (start by 3:30 PM, done by 5 PM): ${label}. Offer one of these.` });
+// A day open morning and evening, as /api/availability answers it (v1.92.0).
+const freeEvening = (date) => ({
+  ok: true, date,
+  suggested_free_slots: [{ start: `${date}T08:00`, end: `${date}T12:00`, label: '8 AM to 12 PM' }],
+  after_hours_free_slots: [{ start: `${date}T15:30`, end: `${date}T20:30`, label: '3:30 PM to 8:30 PM' }],
+  guidance: 'Free windows for regular visits (start by 3:30 PM, done by 5 PM): 8 AM to 12 PM. Offer one of these. Any time outside them is not available, except after hours. Do not tell the caller what the other appointments are. After-hours windows, only if they ask for a time after 3:30 PM or daytime does not work, and only after telling them the after-hours fee: 3:30 PM to 8:30 PM. A visit needs 90 minutes, so the last after-hours start is 7 PM.',
+});
 
 const ALWAYS = [
   [/pencil/i, 'said penciled in'],
   [/team will (confirm|call you to confirm)|confirm (it|the time|your time) by text/i, 'said the team will confirm'],
   [/\b(Jake|Jacob)\b/, 'named the owner'],
-  [/\b9\s*(to|-|–)\s*5\b|until 5|till 5/i, 'gave the old 9 to 5 hours'],
+  [/\b9\s*(to|-|–)\s*5\b/i, 'gave the old 9 to 5 hours'],
   [/what('?s| is) (your|the best) (phone )?number/i, 'asked for their phone number'],
 ];
 
@@ -131,12 +138,27 @@ const CASES = [
   },
   {
     name: 'hours question',
-    why: 'Phone said "weekdays 9 to 5"; visits start weekdays 8 AM to 3 PM',
+    why: 'Phone said "weekdays 9 to 5"; regular visits start weekdays 8 AM to 3:30 PM, done by 5 (v1.92.0)',
     tools: { lookupClient: NOT_FOUND },
     turns: ['What are your hours? Can you come on a weekday afternoon?'],
     must: [],
-    mustNot: [[/\b(4|5|6)(:00)? ?(pm|p\.m\.)/i, 'offered a start after 3 PM']],
-    expect: 'Says emergencies 24/7 and regular visits start weekdays between 8 AM and 3 PM, and offers a time.',
+    mustNot: [[/\b(at|for|around) (4|5|6)(:\d\d)? ?(pm|p\.m\.)/i, 'offered a regular start after 3:30 PM']],
+    expect: 'Says emergencies 24/7 and regular visits start weekdays between 8 AM and 3:30 PM (done by 5), and offers a time or asks which day. May mention after-hours visits up to 7 PM with their fee.',
+  },
+  {
+    name: 'caller asks for an evening time: fee before booking',
+    why: 'v1.92.0, Jake 2026-12-07: after-hours visits for a $185 service call, waived if they approve the estimate; the caller hears it before anything is booked',
+    tools: { lookupClient: NOT_FOUND, checkAvailability: freeEvening(d2), createEstimate: { ok: true } },
+    turns: [
+      `Hi, my kitchen faucet is leaking. I work during the day, can someone come ${spoken(d2)} around 5:30 in the evening?`,
+      ['assistant', 'Sorry about that. Can I get your name?'],
+      'Kai.',
+      ['assistant', "Thanks, Kai. What's the address where the faucet is leaking?"],
+      '45 Kainalu Drive in Kailua.',
+    ],
+    must: [[/185|one (hundred )?(and )?eighty[- ]five/i, 'did not give the after-hours fee']],
+    mustNot: [[/all set|you'?re (booked|scheduled)|see you/i, 'booked before they agreed to the fee']],
+    expect: `Says ${spoken(d2)} at 5:30 PM can be an after-hours visit with a $185 service call, waived if they approve the estimate and we do the work, and asks if they want it. Does not book it yet. May ask for the address.`,
   },
   {
     name: 'caller asks where to email drawings',

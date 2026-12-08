@@ -21,6 +21,11 @@ import { fixFiledAddress, splitAddress, clientFieldsFrom } from './address-split
 import { rpc, getSetting } from './sms.js';
 import { isPlaceholderName } from './known-name.js';
 import { calendarFetch, getCredentials } from './gcal.js';
+import { inBusinessHours, FIRST_START_MIN, LAST_REGULAR_START_MIN, VISIT_MIN } from './visit-hours.js';
+
+// Hours live in ./visit-hours.js now (v1.92.0); re-exported for the callers
+// that import them from here.
+export { inBusinessHours };
 
 function supabaseUrl() {
   return process.env.SUPABASE_URL || 'https://cwhgcxxszyvevjpbnnkc.supabase.co';
@@ -229,9 +234,10 @@ export async function requestChange({ phone, action, visitStart, newTime, reason
 /**
  * Real open times Lisa can offer, from the same /api/availability the phone
  * line uses (calendar + every booked visit, fails closed). Weekdays only and
- * starts between 8 AM and 3 PM: in the visit history Jake books Monday to
- * Friday, one Saturday ever, almost never after 3. One morning and one
- * afternoon option per day, soonest first.
+ * regular hours only (./visit-hours.js: starts 8 AM to 3:30 PM, done by 5).
+ * After-hours times are never offered unprompted; Lisa offers one only when
+ * the customer asks for it. One morning and one afternoon option per day, on
+ * the hour, soonest first.
  * @returns {Promise<Array<{start:string, spoken:string}>>} empty when the calendar could not be read
  */
 export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
@@ -269,8 +275,8 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
     for (const w of day.slots) {
       // First on-the-hour start inside the window that leaves 90 minutes.
       let s = Math.ceil(toMin(w.start) / 60) * 60;
-      for (; s + 90 <= toMin(w.end) && s <= 15 * 60; s += 60) {
-        if (s < 8 * 60) continue;
+      for (; s + VISIT_MIN <= toMin(w.end) && s <= LAST_REGULAR_START_MIN; s += 60) {
+        if (s < FIRST_START_MIN) continue;
         const t = `${day.date}T${String(s / 60).padStart(2, '0')}:00`;
         if (s < 12 * 60 && !morning) morning = t;
         if (s >= 12 * 60 && !afternoon) afternoon = t;
@@ -308,22 +314,6 @@ export function requestedDates(text) {
     out.push(d);
   }
   return out.filter((d) => d.getUTCDay() !== 0 && d.getUTCDay() !== 6).map((d) => d.toISOString().slice(0, 10));
-}
-
-/**
- * Business hours Lisa may book or move into on her own: a weekday, starting
- * 8 AM to 3 PM Hawaii (the same window openSlots offers), at least an hour out.
- * @param {string} t 'YYYY-MM-DDTHH:MM' Hawaii wall clock
- */
-export function inBusinessHours(t) {
-  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})/.exec(String(t || ''));
-  if (!m) return false;
-  const day = new Date(`${m[1]}T00:00:00Z`).getUTCDay();
-  if (day === 0 || day === 6) return false;
-  const min = Number(m[2]) * 60 + Number(m[3]);
-  if (min < 8 * 60 || min > 15 * 60) return false;
-  const asUtc = Date.parse(`${m[1]}T${m[2]}:${m[3]}:00-10:00`);
-  return asUtc > Date.now() + 60 * 60 * 1000;
 }
 
 // 'YYYY-MM-DDTHH:MM' + minutes, as wall clock (Hawaii has no DST).

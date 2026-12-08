@@ -51,6 +51,7 @@ import { draftYelpReply, logYelpBusinessMessage, setYelpPhone, generateYelpBump,
 import { placeCheckinCall } from './_lib/ivr-checkin.js';
 import { sendPaidReceipt } from './_lib/receipt.js';
 import { lisaMoveVisit } from './_lib/visit-move.js';
+import { MOVE_HOURS_LINE } from './_lib/visit-hours.js';
 import { matchClient, upcomingVisits, speakVisit } from './_lib/yelp-booking.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 60 };
@@ -329,7 +330,7 @@ async function phoneMoveVisit(params) {
   if (!visitStart && visits.length > 1) return { ok: false, reason: 'which_one', options: visits.map((v) => speakVisit(v.start)) };
   const r = await lisaMoveVisit({ clientId: m.client.id, visitStart, newTime, who: m.client.name || phone, phone, channel: 'phone' });
   if (r.status === 'moved' || r.status === 'unchanged') return { ok: true, moved_to: speakVisit(r.to), say: `It is done: their visit is now ${speakVisit(r.to)}. Tell them plainly.` };
-  if (r.status === 'outside_hours') return { ok: false, reason: 'outside_hours', say: 'Visits start on weekdays between 8 AM and 3 PM. Ask for a time in that window.' };
+  if (r.status === 'outside_hours') return { ok: false, reason: 'outside_hours', say: `${MOVE_HOURS_LINE} Ask for a time in that window.` };
   if (r.status === 'busy') return { ok: false, reason: 'busy', next_open: r.next?.label ? `${speakVisit(newTime.slice(0, 10))}, ${r.next.label}` : null, say: 'That time is taken. Offer the next open time.' };
   if (r.status === 'check_failed') return { ok: false, reason: 'check_failed', say: 'You could not check the calendar. Ask what day and time window works and say the team will text to confirm.' };
   return { ok: false, reason: 'failed', say: `Say you are updating it to ${speakVisit(newTime)} and the team will text to confirm.` };

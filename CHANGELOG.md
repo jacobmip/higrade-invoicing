@@ -1,5 +1,18 @@
 # HI Grade Invoicing — Changelog
 
+## v1.92.0 — 2026-12-07
+
+- **Jake's personal and Work calendars block Lisa's bookings again.** `/api/availability` (the one check behind phone, text, Yelp, the web form and moves) read only the business calendar since v1.75.0, so a timed event on Jake's personal calendar never stopped a booking. It now reads the business calendar plus every calendar in `google_credentials.read_calendar_ids`. Jake, 2026-12-07: this changes again once a service tech can run calls on his own; flip `PERSONAL_CALENDARS_BLOCK` in `api/availability.js`. Personal events reach Lisa as "Busy", never by title. A personal calendar that no longer exists (404/410) is skipped; anything else still fails closed. Still not blocking, on any calendar: all-day events, events marked Free (Google adds flights and hotels from Gmail as Free) and declined events.
+- **Booking hours: regular visits are done by 5 PM.** Starts 8 AM to 3:30 PM on weekdays (was 3 PM). One copy of the rule in the new `api/_lib/visit-hours.js`, read by text, Yelp, moves, `openSlots`, the phone line's availability and the app's Polish helper.
+- **After-hours visits.** Weekdays, starts after 3:30 PM up to 7 PM, for the $185 service call (price book "Service Call / Diagnostic"), waived if they approve the estimate and we do the work. Jake turned down the book's $425 after-hours call. Lisa offers one only when the customer asks for an evening time, states the fee first and books on their yes:
+  - text and Yelp: an after-hours time they have not heard the fee for gets the fee and "Want me to book it?", nothing booked. A yes after the fee books it and Jake gets a Telegram with the terms quoted. A customer already booked still goes to Jake, now with the fee in the reply.
+  - phone: `/api/availability` returns `after_hours_free_slots` beside `suggested_free_slots`, with guidance; the prompt rule comes from the soul.
+  - Never raised about a visit already on the books, whatever its time.
+  - Moves stay inside regular hours.
+- **Phone prompt, asking for a person:** the never-transfer rule now comes first, and "Let me see if I can get someone" applies only when she is transferring. The old order made gpt-4.1 say "please hold" to a sales caller who named the owner (live prompt failed 2 of 6; now 8 of 8).
+- **Tests:** three new text cases (evening time gets the fee first; a yes after the fee books it as after hours; booked customer asking for an evening time hears the fee), one new phone case (evening time gets the fee before booking). `replay.mjs` finds an open evening on the live calendar and can check what Lisa decided to book (`check`). `run.sh --all`: 37/37 (Yelp format 12, text 12, phone 13), run against the new `/api/availability` served locally.
+- **Calendar:** a Busy "Off island - no bookings" event on the business calendar, Sat Dec 12 to Fri Dec 18 (Jake in Reno).
+
 ## v1.91.2 — 2026-12-07
 
 - **Text Lisa no longer drops a booked customer's request for more work.** A customer with a visit already booked who asked about more work (a water heater on top of a pressure visit) got "You're set for <booked time>" and the new request vanished. The booked-visit guard in `sms-agent.js` replaced any reply naming another time. It now hands these to Jake instead (`needs_human`, nothing booked):

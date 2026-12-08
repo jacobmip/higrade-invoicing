@@ -43,7 +43,16 @@ const only = process.argv[2];
 const { openSlots } = await import('../../api/_lib/yelp-booking.js');
 const free = (await openSlots({ max: 8, days: 5 }).catch(() => [])).find((x) => x.start.slice(0, 10) >= day(2)) || null;
 if (!free) console.log('(no open slot found on the live calendar; "agrees" cases use a fixed time and may hit "taken")');
-const list = cases({ free }).filter((c) => !only || c.name.includes(only));
+// An after-hours time open on the live calendar, for the evening cases.
+const { checkAppointment, speakSlot } = await import('../../api/_lib/availability-check.js');
+let evening = null;
+for (const d of [day(2), day(3), day(4)]) {
+  for (const t of ['17:30', '17:00', '18:00']) {
+    if (!evening && (await checkAppointment(`${d}T${t}`)).status === 'free') evening = { start: `${d}T${t}`, spoken: speakSlot(`${d}T${t}`) };
+  }
+}
+if (!evening) console.log('(no open evening found on the live calendar; evening cases use a fixed time and may hit "taken")');
+const list = cases({ free, evening }).filter((c) => !only || c.name.includes(only));
 let failed = 0;
 await Promise.all(list.map(async (c) => {
   const problems = [];
@@ -57,6 +66,7 @@ await Promise.all(list.map(async (c) => {
     reply = out.reply || '';
     if (out.skip) problems.push(`no reply: ${out.skip}`);
     if (out.hold) problems.push(`held for Jake: ${out.hold}`);
+    if (typeof c.check === 'function') problems.push(...c.check(out));
   } catch (e) {
     problems.push(`draft failed: ${e.message || e}`);
   }

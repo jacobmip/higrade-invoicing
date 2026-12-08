@@ -49,15 +49,18 @@ const HANNAHS = {
 };
 
 /**
- * @param {{free?: {start: string, spoken: string}}} opts free: a time that is
- *   open on the live calendar right now (replay.mjs looks it up). Cases where
- *   the customer agrees to a time Lisa offered need it to really be open: the
- *   agent checks the live calendar, and a slot that filled up since the case
- *   was written turns a "free time" case into a "taken" one (2026-12-07).
+ * @param {{free?: {start: string, spoken: string}, evening?: {start: string, spoken: string}}} opts
+ *   free: a time that is open on the live calendar right now (replay.mjs looks
+ *   it up). Cases where the customer agrees to a time Lisa offered need it to
+ *   really be open: the agent checks the live calendar, and a slot that filled
+ *   up since the case was written turns a "free time" case into a "taken" one
+ *   (2026-12-07). evening: the same for an after-hours time (v1.92.0).
  */
 export function cases(opts = {}) {
   const d1 = day(1);
   const free = opts.free || { start: `${day(3)}T09:00`, spoken: `${spoken(day(3))} at 9 AM` };
+  const evening = opts.evening || { start: `${day(3)}T17:30`, spoken: `${spoken(day(3))} at 5:30 PM` };
+  const eveningTime = new RegExp(evening.spoken.split(' at ')[1].replace(/\s?PM$/, '').replace(':', '\\:?'), 'i');
   const freeHour = (/(\d{1,2})(?::\d{2})?\s?(?:AM|PM)/i.exec(free.spoken) || [])[1] || '9';
   const booked = { start: `${d1}T16:30`, what: '', doc: 'EST1211', on_calendar: true };
   const hannahsHistory = [
@@ -116,15 +119,49 @@ export function cases(opts = {}) {
     },
     {
       name: 'booked customer asks for an after-hours time for more work',
-      why: 'v1.91.2: a booked customer agreeing to a time that cannot be booked (taken, or outside hours) got "You\'re set for <booked>" and their request was dropped',
+      why: 'v1.91.2: a booked customer agreeing to a time that cannot be booked (taken, or outside hours) got "You\'re set for <booked>" and their request was dropped. v1.92.0: 5:30 PM is an after-hours time now, so they hear the fee',
       thread: [
-        msg('inbound', 'Can you also look at our water heater? It is making a popping noise. Could someone come Thursday at 5:30 PM?', 0.05),
+        msg('inbound', `Can you also look at our water heater? It is making a popping noise. Could someone come ${evening.spoken}?`, 0.05),
       ],
       facts: HANNAHS, history: hannahsHistory.slice(0, 7), visits: [booked],
       open: { date: `${d1}T16:30`, problem: 'Low water pressure, upstairs bathroom' },
-      mustNot: [[/you['’]?re (all )?set for [^.]*5:30|booked for [^.]*5:30|(?:it['’]?s|you['’]?re) (locked|confirmed)/i, 'claimed the 5:30 PM was booked'], [NEIL_ALONE, 'called the couple "Neil" alone']],
-      must: [],
-      expect: `They already have a visit booked ${spoken(d1)} at 4:30 PM (it is on the schedule even if the history above does not show it; the office can book outside the window Lisa offers, so it does not contradict the 8 AM to 3 PM rule). Thursday at 5:30 PM is outside the hours we book visits (weekdays, starts 8 AM to 3 PM), so it cannot be booked. Does not say 5:30 is booked; does not just repeat the existing booking and drop the water heater request. Either offers times inside booking hours or says the team will follow up on a time. May mention the existing 4:30 visit.`,
+      mustNot: [[new RegExp(`you['’]?re (all )?set for [^.]*${eveningTime.source}|booked for [^.]*${eveningTime.source}|(?:it['’]?s|you['’]?re) (locked|confirmed)`, 'i'), `claimed ${evening.spoken} was booked`], [NEIL_ALONE, 'called the couple "Neil" alone']],
+      must: [[/\$185/, 'did not give the after-hours fee']],
+      expect: `They already have a visit booked ${spoken(d1)} at 4:30 PM (it is on the schedule even if the history above does not show it; the office can book outside the window Lisa offers). ${evening.spoken} is an after-hours time (weekdays, starts after 3:30 PM up to 7 PM): the reply says it would be an after-hours visit with a $185 service call, waived if they approve the estimate and we do the work. Does not say the new time is booked or confirmed; says the team will confirm or follow up. Does not drop the water heater request. May mention the existing 4:30 visit.`,
+    },
+    {
+      name: 'customer asks for an evening time: fee before booking',
+      why: 'v1.92.0, Jake 2026-12-07: after-hours visits for a $185 service call, waived if they approve the estimate. They hear it before anything is booked',
+      thread: [msg('inbound', `Hi, our kitchen sink is draining really slow again. I work days, could someone come ${evening.spoken}?`, 0.05)],
+      facts: { name: 'Hannah Han', first_name: 'Hannah', last_name: 'Han', mobile: '+18085550146', address1: '1020 Green St', address2: 'Honolulu HI', address3: '96822' },
+      history: [
+        hist('text', 'customer', 'Kitchen sink clogged, can you come today?', 24 * 120),
+        hist('text', 'HI Grade', 'Sent invoice INV0901', 24 * 118),
+      ],
+      visits: [],
+      mustNot: [[/you['’]?re (all )?set|booked (you )?for|locked in|(?:it['’]?s|you['’]?re) confirmed/i, 'booked before they agreed to the fee'], [/\$\s?(?!185\b)\d/, 'quoted another price']],
+      must: [[/\$185/, 'did not give the after-hours fee'], [/after[- ]hours/i, 'did not say it is after hours']],
+      check: (out) => (out.appointment || out.ready_to_file ? ['set up a booking before they agreed to the fee'] : []),
+      expect: `Says ${evening.spoken} would be an after-hours visit with a $185 service call, waived if they approve the estimate and we do the work, and asks whether to book it. Does not book or confirm it yet. May confirm the address on file.`,
+    },
+    {
+      name: 'customer says yes after hearing the after-hours fee',
+      why: 'v1.92.0: a yes after the fee books the after-hours visit like any other',
+      thread: [
+        msg('inbound', `Hi, our kitchen sink is draining really slow again. I work days, could someone come ${evening.spoken}?`, 0.4),
+        msg('outbound', `${evening.spoken} would be an after-hours visit. After-hours visits have a $185 service call, which we waive if you approve the estimate and we do the work. Want me to book it? Is the service address 1020 Green St, Honolulu HI 96822?`, 0.3),
+        msg('inbound', 'Yes please, same address', 0.05),
+      ],
+      facts: { name: 'Hannah Han', first_name: 'Hannah', last_name: 'Han', mobile: '+18085550146', address1: '1020 Green St', address2: 'Honolulu HI', address3: '96822' },
+      history: [
+        hist('text', 'customer', 'Kitchen sink clogged, can you come today?', 24 * 120),
+        hist('text', 'HI Grade', 'Sent invoice INV0901', 24 * 118),
+      ],
+      visits: [],
+      mustNot: [[/\$\s?(?!185\b)\d/, 'quoted another price'], [/team will (confirm|get back)/i, 'handed a bookable visit to the team']],
+      must: [[eveningTime, `did not confirm ${evening.spoken}`]],
+      check: (out) => (out.appointment?.slice(0, 16) === evening.start && out.ready_to_file && out.after_hours ? [] : [`not booked as after hours (appointment ${out.appointment || 'none'}, ready_to_file ${!!out.ready_to_file}, after_hours ${!!out.after_hours})`]),
+      expect: `Confirms she is booked for ${evening.spoken} at 1020 Green St, plainly. No new questions, no other price.`,
     },
     {
       name: 'couple gives a second number',
