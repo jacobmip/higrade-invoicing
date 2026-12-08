@@ -1,5 +1,16 @@
 # HI Grade Invoicing — Changelog
 
+## v1.93.0 — 2026-12-07
+
+- **Takeoffs: a plan set or a scope list in, a priced job out.** New admin tab under More. Upload the plans (PDF) or site photos, or paste the contractor's scope, and tap Build the takeoff. You get the fixtures by room, a material list with your Ferguson part numbers and your last cost for each, labor hours by phase, the questions to send the contractor, and estimate lines written the way you write them (Drain Rough-In, Water Line Rough-In, Gas, Finish Trim). Create estimate makes the draft and opens it.
+  - Two halves on purpose. The takeoff agent (`api/_lib/takeoff-agent.js`, Opus 5.5) only reads: what is on the drawings and what it could not see. The engine (`api/_lib/takeoff-engine.js`) does every count and every dollar, so the same job always gives the same price. Change a fixture count or a run length and it reprices on the spot with no AI call.
+  - Priced with the price book formula ($285 an hour plus parts at markup). The hours are fitted to INV0700, the Hunekai St bath and laundry: you billed $4,600 / $3,200 / $3,900 and the engine gives $4,625 / $3,425 / $3,925. One paid job is a thin fit; it comes out 13 to 25% under your older EST0500.
+  - One judgment call to confirm: the 2x small-part markup goes by the line total, not the unit cost. By unit cost, every foot of copper pipe is "under $20" and gets doubled.
+  - Built for houses, additions and small remodels. Commercial items (flush valves, floor sinks, backflow, core drilling, after-hours work) are listed as "Not priced by the calculator" for you to price by hand. Gas is priced and always flagged for a check.
+  - Hours, costs and markup show on the Takeoffs screen only. The estimate gets the line, its description and its price.
+- Migration 133 (applied): `takeoffs` table and the private `takeoff-plans` file bucket, admin only.
+- New edge route `/api/takeoff` (admin session only; does not count against the 12 functions). Tests: `node --test test/takeoff.test.mjs`, `test/e2e/takeoffs.mjs`.
+
 ## v1.92.0 — 2026-12-07
 
 - **Jake's personal and Work calendars block Lisa's bookings again.** `/api/availability` (the one check behind phone, text, Yelp, the web form and moves) read only the business calendar since v1.75.0, so a timed event on Jake's personal calendar never stopped a booking. It now reads the business calendar plus every calendar in `google_credentials.read_calendar_ids`. Jake, 2026-12-07: this changes again once a service tech can run calls on his own; flip `PERSONAL_CALENDARS_BLOCK` in `api/availability.js`. Personal events reach Lisa as "Busy", never by title. A personal calendar that no longer exists (404/410) is skipped; anything else still fails closed. Still not blocking, on any calendar: all-day events, events marked Free (Google adds flights and hotels from Gmail as Free) and declined events.

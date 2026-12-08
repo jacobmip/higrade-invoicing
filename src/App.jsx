@@ -23,6 +23,7 @@ import { NAV_APPS, getNavApp, setNavApp } from './navApp.js';
 import { JobContactActions, JobClockButton } from './JobActions.jsx';
 import CallsTab from './CallsTab.jsx';
 import LocationLog from './LocationLog.jsx';
+import Takeoffs from './Takeoffs.jsx';
 import AIChatLog from './AIChatLog.jsx';
 import CallRecordings, { CallRecordingModal } from './CallRecordings.jsx';
 import PriceBook from './PriceBook.jsx';
@@ -287,6 +288,7 @@ function createdLabel(doc, byName) {
   if (v === "app_ai_chat") return `${what} created by the invoice AI chat${by}`;
   if (v === "app_header_ai") return `${what} created by the AI assistant${by}`;
   if (v === "app_price_book") return `${what} created from the Price Book${by}`;
+  if (v === "app_takeoff") return `${what} created from a takeoff${by}`;
   if (v === "app_conversion") return `${what} converted from${from || " another document"}${by}`;
   if (v === "app_duplicate") return `${what} duplicated from${from || " another document"}${by}`;
   if (v === "customer_signed") return `${what} created when the customer signed${from || " the estimate"}`;
@@ -14820,6 +14822,7 @@ export default function App() {
     ...(isAdmin ? [{ id: "calls", label: "Calls", icon: "phone" }] : []),
     ...(isAdmin ? [{ id: "location", label: "Location", icon: "pin" }] : []),
     ...(isAdmin ? [{ id: "aichats", label: "AI Chats", icon: "ai" }] : []),
+    ...(isAdmin ? [{ id: "takeoffs", label: "Takeoffs", icon: "pencil" }] : []),
     { id: "timeclock", label: "Time Clock", icon: "clock"    },
     { id: "payments",  label: "Payments",   icon: "dollar"   },
     { id: "pricebook", label: "Price Book", icon: "items"    },
@@ -15072,6 +15075,20 @@ export default function App() {
         {tab === "calendar"  && <CalendarTab isAdmin={isAdmin && !effectiveOwnerId} invoices={filteredData.invoices} gcalAuthed={gcalAuthed} gcalMissing={gcalMissing} onAuthChange={setGcalAuthed} defaultJobMinutes={defaultJobMins} onOpenInvoice={openInvoiceById} focusDate={calendarFocus} onFocusConsumed={() => setCalendarFocus(null)} onEventsFetched={reconcileFromEvents} />}
         {tab === "calls" && isAdmin && <CallsTab isAdmin={isAdmin} setSubHeader={setSubHeader} onOpenInvoice={openInvoiceById} onOpenClient={(clientId) => { setView("list"); setTab("clients"); setOpenClientId(clientId); }} />}
         {tab === "location" && isAdmin && <LocationLog isAdmin={isAdmin} users={allUsers} onOpenInvoice={openInvoiceById} />}
+        {tab === "takeoffs" && isAdmin && <Takeoffs clients={data.clients} onOpenInvoice={openInvoiceById} onOpenDoc={(doc) => { setSelected(doc); setNewDocType("estimate"); setView("form"); }} onCreateEstimate={({ client, items }) => {
+          // Same client and job site fields the chat agent's create_document sets,
+          // so the estimate opens the way one made in the form does.
+          const site = (Array.isArray(client.addresses) && client.addresses[0]) || null;
+          const lines = site
+            ? { address1: site.line1 || "", address2: site.line2 || "", address3: site.line3 || "" }
+            : { address1: client.address1 || "", address2: client.address2 || "", address3: client.address3 || "" };
+          return handleGlobalAIAction({
+            action: "create_estimate", createdVia: "app_takeoff",
+            invoice: { client: client.name, client_id: client.id, items, notes: "",
+              clientInfo: { name: client.name, email: client.email || "", phone: client.phone || client.mobile || "", ...lines },
+              jobAddress: site || client.billingAddress || null },
+          }, { strict: true });
+        }} />}
         {tab === "aichats" && isAdmin && <AIChatLog isAdmin={isAdmin} users={allUsers} onOpenInvoice={openInvoiceById} />}
         {tab === "timeclock" && <TimeClockTab invoices={filteredData.invoices || []} isAdmin={isAdmin} myId={session?.user?.id} users={allUsers} onOpenInvoice={openInvoiceById} onShiftChange={setOpenShift} activitySeg={activitySeg} />}
         {tab === "settings"  && <SettingsTab onAfterRestore={() => window.location.reload()} profile={profile} isAdmin={isAdmin} allUsers={allUsers} viewAsUserId={viewAsUserId} setViewAsUserId={setViewAsUserId} refreshUsers={refreshUsers} onSetTier={handleSetTier} />}
