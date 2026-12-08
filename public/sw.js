@@ -1,4 +1,4 @@
-// v1.95.0
+// v1.95.1
 // Service worker for HI Grade Invoicing.
 // Strategy:
 //   - HTML (navigation): network-first, fall back to cache only when offline.

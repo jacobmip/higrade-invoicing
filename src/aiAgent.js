@@ -26,6 +26,7 @@ import { logAiChat } from './db.js';
 import { sendLisaText, queueLisaCall, approveLisaCall, checkinCall } from './lisaActions.js';
 import { runChangeOrderAction, jobInvoiceId } from './ChangeOrders.jsx';
 import { newTurnId, saveCheckpoint, clearCheckpoint } from './agentResume.js';
+import { sentBy } from './messageAttribution.js';
 
 const MAX_STEPS = 12;            // model calls per message
 // A model call that has not answered in this long is treated as dead. Before
@@ -363,9 +364,25 @@ async function queryDatabase(input) {
 }
 
 // The SMS thread for one client or phone, oldest first, each line labelled by
-// who sent it. related_call_id is overloaded (Twilio SID, Vapi call id or
-// null): null on an outbound row means Jake typed it in the app, anything else
-// means Lisa's automation sent it. RLS (owner or admin) decides what comes back.
+// who sent it. RLS (owner or admin) decides what comes back.
+//
+// WHO SENT AN OUTBOUND MESSAGE. This was exactly backwards until v1.95.1, so
+// Lisa read her own automatic replies as Jake's and told him "I saw your reply
+// in the thread" about a text she had sent herself 22 seconds earlier.
+//
+// related_call_id is overloaded, and the rule is the opposite of what it looks
+// like. Every path a HUMAN triggers goes out through a route that captures the
+// Twilio send and stores its SID (SM/MM):
+//     sms-inbound.js admin branch  (Jake typing in the app, and Lani)
+//     on-my-way.js, change-order.js, receipt.js   (Jake taps a button)
+// Every path LISA drives on her own stores null or a Vapi call id instead:
+//     sms-agent.js logOutbound, sms-reply-capture.js, schedule-request.js  (null)
+//     vapi-call-ended.js                                   (Vapi uuid, not SM)
+//
+// So: an SM/MM prefix means Jake, and null-or-anything-else means Lisa.
+// test/message-attribution.test.mjs pins this. If someone later "fixes"
+// logOutbound to record its Twilio SID, that test fails loudly, which is the
+// point: the signal would be gone and attribution would silently invert again.
 async function getMessages(input, ctx) {
   const clientId = String(input.client_id || '').trim();
   let digits = String(input.phone_number || '').replace(/\D/g, '').slice(-10);
@@ -389,7 +406,7 @@ async function getMessages(input, ctx) {
   const when = (t) => new Date(t).toLocaleString('en-US', {
     timeZone: 'Pacific/Honolulu', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
   });
-  const who = (m) => m.direction === 'inbound' ? 'CUSTOMER' : (m.related_call_id ? 'LISA' : 'JAKE');
+  const who = (m) => (m.direction === 'inbound' ? 'CUSTOMER' : sentBy(m.related_call_id));
   const thread = rows.map(m => {
     const att = Array.isArray(m.media) && m.media.length ? ` [${m.media.length} attachment${m.media.length === 1 ? '' : 's'}]` : '';
     return `[${when(m.created_at)}] ${who(m)}: ${m.body || ''}${att}`;

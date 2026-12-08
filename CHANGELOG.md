@@ -1,5 +1,14 @@
 # HI Grade Invoicing — Changelog
 
+## v1.95.1 — 2026-12-08
+
+- **Lisa was reading her own texts as Jake's.** She told him "I saw your reply to him in the thread" about a message she had sent herself 22 seconds after the customer wrote in. The rule deciding who sent an outbound text was exactly inverted.
+  - `client_messages.related_call_id` is the only record of who sent an outbound message, and it reads backwards from how it looks. Only the paths a **human** triggers capture the Twilio response and store its message SID: the `sms-inbound.js` admin branch (Jake typing in the app, and Lani), `on-my-way.js`, `_lib/change-order.js` and `_lib/receipt.js`. The paths **Lisa** drives on her own store null (`logOutbound`, `sms-reply-capture.js`, `schedule-request.js`) or a Vapi call id (`vapi-call-ended.js`).
+  - `src/aiAgent.js` and the `query_database` tool description both said the opposite: SID means Lisa, null means Jake. So every text Jake sent by hand was labelled LISA and every automatic reply Lisa sent was labelled JAKE, in both the thread she reads and the prompt telling her how to read it.
+  - Fixed in new `src/messageAttribution.js`, which both now use. A Vapi call id is correctly Lisa, not Jake, because it is not a message SID.
+  - 10 tests (`test/message-attribution.test.mjs`), including the real thread from the screenshot asserted both ways: correct under the new rule, inverted under the old one.
+  - **Two of those tests read the send paths themselves**, because the whole rule rests on Lisa's paths not recording a SID. A well-meaning change to `logOutbound` would destroy the signal and silently invert attribution again; now it fails out loud instead. The durable fix is a `sent_by` column on `client_messages`, which this does not add.
+
 ## v1.95.0 — 2026-12-08
 
 - **Notifications actually arrive now, over Telegram instead of Apple push.** New `api/_lib/telegram.js` is the one place in the app that reaches Jake, mirroring `AI-OS/scripts/notify.sh` on the Mac side. Free, no Apple Developer enrolment, and not tied to one device or app install, so it works from the home-screen PWA, the desktop browser and any server route. No node builtins, so edge routes can import it.

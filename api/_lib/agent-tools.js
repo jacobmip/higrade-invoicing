@@ -224,7 +224,7 @@ export const AGENT_TOOLS = [
       'clients (name, email, phone, address1, address2, address3, addresses), payments (invoice_id, amount, method, date), expenses, saved_items, invoice_events (invoice_id, kind, created_at), ' +
       'client_messages (id, client_id, phone_number, direction (\'inbound\'/\'outbound\'), body, related_call_id, created_at, media). ' +
       'direction inbound means the customer sent it; outbound means it was sent to the customer. ' +
-      'related_call_id is the Twilio SID: if it starts with SM or MM, you (Lisa) sent it automatically; if null or empty, Jake sent it manually from the app. ' +
+      'related_call_id on an outbound row says WHO SENT IT, and it is the opposite of what it looks like: a Twilio SID (starts with SM or MM) means JAKE sent it by hand from the app, because only the paths a human triggers capture the send. Null, or an id that is not SM/MM (a Vapi call id), means YOU (Lisa) sent it automatically. Do not claim Jake replied to someone on the strength of this field alone; if it matters, say which it was and that you are reading it from the log. ' +
       'Messages for a client: client_messages?client_id=eq.{uuid}&order=created_at.asc. By phone: client_messages?phone_number=ilike.*{last10digits}*&order=created_at.asc. Prefer get_messages for reading a thread. ' +
       'Totals are not stored; sum qty*price. Example: invoices?select=id,client_name,date,source&source=eq.ai_receptionist&order=created_at.desc&limit=10',
     input_schema: {
