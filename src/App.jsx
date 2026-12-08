@@ -30,7 +30,8 @@ import PriceBook from './PriceBook.jsx';
 import { resolveBillTo, isJobSiteEcho } from './billTo.js';
 import WelcomePage, { PendingSetupScreen } from './WelcomePage.jsx';
 import ApproveCallPage from './ApproveCallPage.jsx';
-import { runAgentMessage, describeFailure, claimsAction } from './aiAgent.js';
+import { runAgentMessage, describeFailure, claimsAction, notifyTurnFinished } from './aiAgent.js';
+import { loadCheckpoint, clearCheckpoint, describeCheckpoint } from './agentResume.js';
 import { runDocMessage } from './docAgent.js';
 import { APP_VERSION, APP_BUILD_DATE } from './version.js';
 import { weekStartOf, weekEndOf, tierFor } from './commissionTiers.js';
@@ -2663,7 +2664,7 @@ function FollowUpModal({ invoice, gcalAuthed, onClose, onSave }) {
 }
 
 // ─── Global AI Modal ──────────────────────────────────────────────────────────
-function GlobalAIModal({ data, getData, userLabel, openDocId, msgs, setMsgs, onResetChat, onClose, onAction, onOpenDoc, onOpenClient }) {
+function GlobalAIModal({ data, getData, userLabel, userId, openDocId, msgs, setMsgs, onResetChat, onClose, onAction, onOpenDoc, onOpenClient }) {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   // What the agent is doing right now ("Looking up Karen"), shown under the
@@ -2906,6 +2907,122 @@ function GlobalAIModal({ data, getData, userLabel, openDocId, msgs, setMsgs, onR
   // things up and makes changes through tools, sees each result, and keeps
   // going until the job is done. Replaced the old single-shot call that had
   // to type its actions as JSON into the reply.
+  // ─── Suspend and resume (v1.94.0) ──────────────────────────────────────────
+  // iOS freezes the WebView when the phone locks or Jake switches apps, which
+  // orphans the in-flight fetch to /api/ai. Lisa's loop runs in the browser, so
+  // the whole turn used to die there: the spinner never resolved and the answer
+  // was gone. The loop in src/aiAgent.js now checkpoints itself after every
+  // model call and every tool (see src/agentResume.js for why per-tool and not
+  // per-step), so what is left to do here is kill a fetch the suspend already
+  // orphaned, pick the turn back up, and push a notification if it finished
+  // while Jake was not looking.
+  const abortRef = useRef(null);
+  const runningRef = useRef(false);
+  const hiddenAtRef = useRef(0);
+  const resumeCheckedRef = useRef(false);
+
+  // Hidden for longer than this and the connection is assumed dead. Under it,
+  // leave the request alone: /api/ai writes a heartbeat every few seconds and
+  // the fetch usually survives a glance at a text message, so aborting early
+  // would pay for the same Opus turn twice.
+  const SUSPEND_ABORT_MS = 25_000;
+
+  const buildCtx = () => ({
+    getData,
+    calcTotals,
+    onAction: (parsed) => onAction(parsed, { strict: true }),
+    scheduleJob: scheduleFromChat,
+    openDocId,
+    cleanText: stripActionBlocks,
+  });
+
+  // One turn, either fresh or picked up from a checkpoint.
+  const runTurn = async ({ prior, userMsg, resume = null, autoResumesLeft = 1 }) => {
+    if (runningRef.current) return;
+    runningRef.current = true;
+    const ctl = new AbortController();
+    abortRef.current = ctl;
+    setLoading(true);
+    setProgress(resume ? "Picking up where I left off" : "Thinking");
+    try {
+      const { reply, cards, trace, agentCtx: ctxBlock } = await runAgentMessage({
+        priorMsgs: prior || [],
+        text: userMsg?.text,
+        photos: userMsg?.photos,
+        userLabel,
+        onProgress: setProgress,
+        ctx: buildCtx(),
+        userId,
+        surface: "agent",
+        signal: ctl.signal,
+        resume,
+      });
+      // Keep the context block on the stored user message so later turns
+      // replay it byte-for-byte (better prompt caching), and the action trace
+      // on the reply so the model remembers what it did.
+      setMsgs(p => {
+        const out = [...p];
+        if (userMsg) {
+          const ui = out.lastIndexOf(userMsg);
+          if (ui >= 0) out[ui] = { ...userMsg, agentCtx: ctxBlock };
+        }
+        const [first, ...rest] = cards;
+        out.push({ role: "assistant", text: reply, ...(first ? { card: first } : {}), ...(trace ? { agentTrace: trace } : {}) });
+        for (const card of rest) out.push({ role: "assistant", text: "", card });
+        return out;
+      });
+      // Finished while the app was in the background: tell his phone, since he
+      // is not watching the screen that just updated.
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        notifyTurnFinished({ kind: "done", preview: reply });
+      }
+    } catch (e) {
+      console.error("[agent]", e);
+      const cp = e?.resumable && userId ? loadCheckpoint(userId, "agent") : null;
+      // Back in the foreground with a live checkpoint: just continue, rather
+      // than making Jake re-ask. Capped so a genuinely dead network cannot
+      // spin here.
+      if (cp && autoResumesLeft > 0 && typeof document !== "undefined" && document.visibilityState === "visible") {
+        runningRef.current = false;
+        abortRef.current = null;
+        return runTurn({ prior, userMsg, resume: cp, autoResumesLeft: autoResumesLeft - 1 });
+      }
+      if (cp) {
+        setMsgs(p => [...p, { role: "assistant", text: `That got cut off when the app went to sleep. ${describeCheckpoint(cp)} Reopen the chat and I will finish it.` }]);
+      } else {
+        setMsgs(p => [...p, { role: "assistant", text: describeFailure(e) }]);
+      }
+    }
+    abortRef.current = null;
+    runningRef.current = false;
+    setLoading(false); setProgress("");
+  };
+
+  // Opening the chat picks up anything the last session left unfinished.
+  useEffect(() => {
+    if (resumeCheckedRef.current || !userId) return;
+    resumeCheckedRef.current = true;
+    const cp = loadCheckpoint(userId, "agent");
+    if (cp) runTurn({ prior: [], userMsg: null, resume: cp });
+  }, [userId]);
+
+  // Abort a request the suspend already killed, so the turn can resume now
+  // instead of waiting out the three-minute timeout in aiAgent.js.
+  useEffect(() => {
+    const onVis = () => {
+      if (document.visibilityState === "hidden") { hiddenAtRef.current = Date.now(); return; }
+      const away = Date.now() - (hiddenAtRef.current || 0);
+      hiddenAtRef.current = 0;
+      if (runningRef.current && away > SUSPEND_ABORT_MS) abortRef.current?.abort();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
+
+  // Closing the modal stops the turn. The checkpoint stays on disk, so
+  // reopening the chat continues it.
+  useEffect(() => () => abortRef.current?.abort(), []);
+
   const send = async () => {
     const text = input.trim();
     const hasPhotos = pendingPhotos.length > 0;
@@ -2919,40 +3036,8 @@ function GlobalAIModal({ data, getData, userLabel, openDocId, msgs, setMsgs, onR
       photos: photosForSend.length ? photosForSend.map(p => p.dataUrl) : undefined,
     };
     const prior = msgs;
-    setMsgs(p => [...p, userMsg]); setLoading(true); setProgress("Thinking");
-    try {
-      const { reply, cards, trace, agentCtx } = await runAgentMessage({
-        priorMsgs: prior,
-        text: userMsg.text,
-        photos: userMsg.photos,
-        userLabel,
-        onProgress: setProgress,
-        ctx: {
-          getData,
-          calcTotals,
-          onAction: (parsed) => onAction(parsed, { strict: true }),
-          scheduleJob: scheduleFromChat,
-          openDocId,
-          cleanText: stripActionBlocks,
-        },
-      });
-      // Keep the context block on the stored user message so later turns
-      // replay it byte-for-byte (better prompt caching), and the action trace
-      // on the reply so the model remembers what it did.
-      setMsgs(p => {
-        const out = [...p];
-        const ui = out.lastIndexOf(userMsg);
-        if (ui >= 0) out[ui] = { ...userMsg, agentCtx };
-        const [first, ...rest] = cards;
-        out.push({ role: "assistant", text: reply, ...(first ? { card: first } : {}), ...(trace ? { agentTrace: trace } : {}) });
-        for (const card of rest) out.push({ role: "assistant", text: "", card });
-        return out;
-      });
-    } catch (e) {
-      console.error("[agent]", e);
-      setMsgs(p => [...p, { role: "assistant", text: describeFailure(e) }]);
-    }
-    setLoading(false); setProgress("");
+    setMsgs(p => [...p, userMsg]);
+    await runTurn({ prior, userMsg });
   };
 
   const confirmEmail = async (idx) => {
@@ -13416,6 +13501,10 @@ export default function App() {
   // Reset the global AI chat: clears history and restores the greeting.
   const resetGlobalAIChat = () => {
     setGlobalAIMsgs([{ role: "assistant", text: "Aloha Jake. What can I help you with today?" }]);
+    // Clearing the chat also drops any turn that was waiting to be resumed,
+    // or reopening the chat would pick up a question from the history Jake
+    // just deleted (v1.94.0).
+    if (session?.user?.id) clearCheckpoint(session.user.id, "agent");
   };
 
   const addExpense = async (exp) => {
@@ -14949,7 +15038,7 @@ export default function App() {
       )}
       {deepLinkCallId && isAdmin && <CallRecordingModal callId={deepLinkCallId} onClose={() => setDeepLinkCallId(null)} />}
       {openingDoc && <div style={{ position: "fixed", inset: 0, zIndex: 9999, background: "rgba(255,255,255,0.7)", display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Barlow Condensed', sans-serif", fontWeight: 700, fontSize: 18, color: "#1a2b4a" }}>Loading...</div>}
-      {showGlobalAI && <GlobalAIModal data={data} getData={() => dataRef.current} userLabel={`${profile?.display_name || session?.user?.email || "unknown"} (${isAdmin ? "admin" : "tech"})`} openDocId={() => (view === "form" ? selected?.id || null : null)} msgs={globalAIMsgs || []} setMsgs={setGlobalAIMsgs} onResetChat={resetGlobalAIChat} onClose={() => setShowGlobalAI(false)} onAction={handleGlobalAIAction} onOpenDoc={(inv) => { setShowGlobalAI(false); setSelected((dataRef.current?.invoices || []).find(i => i.id === inv?.id) || inv); setView("form"); /* the card holds a copy from when it was made; open the live one, or later visits and edits drop out (v1.72.3) */ }} onOpenClient={(cl) => { setShowGlobalAI(false); setView("list"); setTab("clients"); setOpenClientId(cl.id); }} />}
+      {showGlobalAI && <GlobalAIModal data={data} getData={() => dataRef.current} userLabel={`${profile?.display_name || session?.user?.email || "unknown"} (${isAdmin ? "admin" : "tech"})`} userId={session?.user?.id || null} openDocId={() => (view === "form" ? selected?.id || null : null)} msgs={globalAIMsgs || []} setMsgs={setGlobalAIMsgs} onResetChat={resetGlobalAIChat} onClose={() => setShowGlobalAI(false)} onAction={handleGlobalAIAction} onOpenDoc={(inv) => { setShowGlobalAI(false); setSelected((dataRef.current?.invoices || []).find(i => i.id === inv?.id) || inv); setView("form"); /* the card holds a copy from when it was made; open the live one, or later visits and edits drop out (v1.72.3) */ }} onOpenClient={(cl) => { setShowGlobalAI(false); setView("list"); setTab("clients"); setOpenClientId(cl.id); }} />}
 
       <div ref={globalHeaderRef} style={{ position: "fixed", top: 0, left: "50%", transform: "translateX(-50%)", width: "100%", maxWidth: textZoom === 1 ? 480 : "none", zIndex: 600, boxShadow: "0 2px 12px rgba(0,0,0,0.3)" }}>
         <div style={{ background: NAVY, padding: "16px 20px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>

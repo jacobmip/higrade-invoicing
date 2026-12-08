@@ -1,5 +1,18 @@
 # HI Grade Invoicing — Changelog
 
+## v1.94.0 — 2026-12-07
+
+- **Lisa's chat survives the phone locking.** Her reply loop runs in the browser, so locking the phone or switching apps mid-question used to kill the in-flight request and strand the whole turn behind a spinner that never resolved. The answer was gone and the question had to be re-asked. Now the turn checkpoints itself as it goes and picks up where it left off.
+  - The checkpoint records progress *inside* a step, not just which step it was on (`src/agentResume.js`). That is the safety property: a resumed turn continues at the next tool and never re-runs one that already finished. Replaying `record_payment` would charge a customer twice, so re-sending the conversation to the model is allowed and re-running a write is not. Verified against a scripted three-payment turn resumed from the middle.
+  - Coming back to the app finishes the turn automatically. If it cannot, the chat says what was left unfinished and which question it was, instead of failing silently.
+  - `callModel` had no AbortController at all, which is why a dead connection never errored. It now has one plus a 3-minute timeout, and returning to the foreground after 25+ seconds away kills the orphaned request so the resume is immediate rather than a three-minute wait.
+  - Clearing the chat history also drops any pending turn, so reopening cannot resurrect a deleted question.
+  - Screenshots are shed from an oversized checkpoint (replayed ones first, then all) rather than blowing the localStorage quota the chat history cache shares. A checkpoint is dropped after 30 minutes, on a user mismatch, or on a format change.
+- **A push when a turn lands while you are not looking.** New `api/ai-notify.js` (edge, so it costs none of the 12 node function slots). Unlike `/api/ai` next door it requires a real signed-in Supabase user, verified on every call, and fixes the notification title server-side: an open push endpoint is a way to put arbitrary text on the owner's lock screen. APNs signing moved to `api/_lib/push-edge.js`, which does ES256 through Web Crypto because the existing `_lib/notify.js` needs `node:crypto` and cannot load on edge.
+- **iOS: the app asks for a few more seconds before it suspends** (`AppDelegate.swift`, `beginBackgroundTask`), so a nearly-finished answer can land instead of being cut off. Best-effort — iOS grants around 30 seconds and can refuse. **This part needs an Xcode rebuild to reach the phone;** everything above ships in the web deploy.
+- Docs: `/api/ai` is recorded in CLAUDE.md as unauthenticated with `Access-Control-Allow-Origin: *`, an open relay to Anthropic on Jake's API key. Pre-existing and still open.
+- Corrected the edge route count in CLAUDE.md from twelve to fourteen in both places it is stated.
+
 ## v1.93.0 — 2026-12-07
 
 - **Takeoffs: a plan set or a scope list in, a priced job out.** New admin tab under More. Upload the plans (PDF) or site photos, or paste the contractor's scope, and tap Build the takeoff. You get the fixtures by room, a material list with your Ferguson part numbers and your last cost for each, labor hours by phase, the questions to send the contractor, and estimate lines written the way you write them (Drain Rough-In, Water Line Rough-In, Gas, Finish Trim). Create estimate makes the draft and opens it.

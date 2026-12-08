@@ -25,8 +25,17 @@ import { canonicalMethod } from './paymentMethods.js';
 import { logAiChat } from './db.js';
 import { sendLisaText, queueLisaCall, approveLisaCall, checkinCall } from './lisaActions.js';
 import { runChangeOrderAction, jobInvoiceId } from './ChangeOrders.jsx';
+import { newTurnId, saveCheckpoint, clearCheckpoint } from './agentResume.js';
 
 const MAX_STEPS = 12;            // model calls per message
+// A model call that has not answered in this long is treated as dead. Before
+// v1.92.0 there was no AbortController here at all, so a fetch orphaned by iOS
+// suspending the WebView never settled: the promise stayed pending and the
+// chat showed a spinner forever instead of an error Jake could act on. Opus
+// with adaptive thinking can legitimately take well over a minute on a pricing
+// question, so this is generous on purpose — it is a dead-connection detector,
+// not a performance budget.
+const MODEL_TIMEOUT_MS = 180_000;  // 3 minutes
 const MAX_RESULT_CHARS = 12000;  // per tool result sent back to the model
 const HISTORY_MESSAGES = 30;     // earlier chat turns replayed as context
 // Screenshots stay visible for a few messages after they are sent, so a
@@ -990,12 +999,45 @@ function buildHistory(msgs, cleanText, photoBudget) {
   return out;
 }
 
-async function callModel(messages) {
-  const res = await fetch(api('/api/ai'), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ mode: 'agent', messages }),
-  });
+// One model turn. `signal` lets the caller abort (the chat was closed, the
+// turn was superseded); the internal timeout covers the case nobody is left to
+// abort it, which is the suspended-WebView case this whole file now guards
+// against.
+async function callModel(messages, { signal } = {}) {
+  const ctl = new AbortController();
+  // Always abort with no reason so fetch rejects with a standard AbortError.
+  // Passing a custom Error here would hand that object to the caller instead,
+  // and a plain `new Error('timeout')` has name 'Error', which would slip past
+  // the AbortError check below and be reported as a hard failure rather than
+  // the resumable one it is.
+  const timer = setTimeout(() => ctl.abort(), MODEL_TIMEOUT_MS);
+  const onOuterAbort = () => ctl.abort();
+  if (signal) {
+    if (signal.aborted) ctl.abort();
+    else signal.addEventListener('abort', onOuterAbort, { once: true });
+  }
+  let res;
+  try {
+    res = await fetch(api('/api/ai'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'agent', messages }),
+      signal: ctl.signal,
+    });
+  } catch (err) {
+    // Distinguish "we gave up on a connection that went nowhere" from a real
+    // network failure, because the first one is resumable and the second may
+    // not be. App.jsx keys its resume prompt off this.
+    if (err?.name === 'AbortError') {
+      const e = new Error('The connection dropped before Lisa answered.');
+      e.resumable = true;
+      throw e;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onOuterAbort);
+  }
   const data = await res.json();
   if (data?.error) throw new Error(data.error.message || data.error);
   if (data?.type === 'error') throw new Error(data?.error?.message || 'API error');
@@ -1021,71 +1063,175 @@ async function callModel(messages) {
 const CLAIM_RE = /\b(i'?ve\s+(added|created|updated|changed|removed|deleted|scheduled|sent|recorded|saved|set|drafted|prepared|written|put together)|i\s+(added|created|updated|changed|removed|deleted|scheduled|sent|recorded|saved|set|drafted|prepared|wrote|put together)|just\s+(added|created|updated|removed|scheduled|deleted|sent|recorded|saved|drafted)|drafted\s+(up|a|the|your)|(here'?s|here is)\s+(the|your)\s+draft|^\s*done\b|\bdone[.!]|\b(duplicated|copied)\b|(create_change_order|duplicate_item|update_change_order|send_change_order|draft_change_order|add_items|add_line_items|create_invoice|create_estimate|create_document|create_client|update_item|update_line_item|update_invoice|update_document|remove_item|remove_line_item|add_payment|record_payment|schedule_job|send_email|send_document_email|send_sms|send_yelp|place_call|delete_invoice|delete_document))/i;
 export function claimsAction(text) { return CLAIM_RE.test(text || ''); }
 
-export async function runAgentMessage({ priorMsgs, text, photos, userLabel, ctx, onProgress }) {
-  const agentCtx = contextBlock(userLabel);
-  const content = [...imageBlocks(photos), { type: 'text', text: agentCtx + (text || '(see attached photo)') }];
+/**
+ * Tell Jake's phone that a turn landed while he was not looking at the app.
+ *
+ * Only the browser knows a turn finished — the loop runs here, so there is
+ * nothing server-side to notice it or poll for it. /api/ai-notify verifies the
+ * signed-in user and supplies the title itself; all we send is a short preview
+ * of Lisa's own words.
+ *
+ * `keepalive` matters: this is called at the moment the app is going away, and
+ * a normal fetch is cancelled when the page is torn down. Fire and forget, and
+ * never let a failure here surface in the chat — a missing notification is not
+ * worth an error bubble on top of a perfectly good answer.
+ */
+export async function notifyTurnFinished({ kind = 'done', preview = '' } = {}) {
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    if (!token) return;
+    await fetch(api('/api/ai-notify'), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ kind, preview }),
+      keepalive: true,
+    });
+  } catch (e) {
+    console.warn('[agent] turn notification failed:', e?.message || e);
+  }
+}
 
-  // Append-only within the message: every model call re-sends this array with
-  // the previous response and tool results added on the end, unmodified, which
-  // is what keeps the model's own reasoning valid between steps.
-  const photoBudget = Math.max(0, PHOTO_REPLAY_MAX - (photos || []).length);
-  const working = [...buildHistory(priorMsgs, ctx.cleanText, photoBudget), { role: 'user', content }];
-  const cards = [];
-  const trace = [];
-  let reply = '';
-  let ghostRetried = false;
-  let wroteAnything = false;
-
-  for (let step = 0; step < MAX_STEPS; step++) {
-    onProgress?.(step === 0 ? 'Thinking' : 'Working');
-    const resp = await callModel(working);
-    working.push({ role: 'assistant', content: resp.content || [] });
-    const said = (resp.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
-
-    if (resp.stop_reason === 'refusal') {
-      reply = said || 'I can\'t help with that one.';
-      break;
+// Execute the tool calls of the current step, starting at st.toolIdx.
+//
+// The counter is advanced and checkpointed after each individual tool, before
+// the next one starts. That ordering is the whole safety argument for resume:
+// if the WebView is suspended between two tools, the checkpoint on disk
+// already counts the finished one, so picking the turn back up runs the next
+// tool and never the one that just recorded a payment or minted a document
+// number. Re-sending the conversation to the model is free of side effects;
+// re-running a write tool is not.
+async function runToolsFrom(st, ctx, onProgress, checkpoint) {
+  while (st.toolIdx < st.toolBlocks.length) {
+    const block = st.toolBlocks[st.toolIdx];
+    onProgress?.(progressLabel(block.name, block.input));
+    const result = await execTool(block.name, block.input, ctx);
+    if (result?.card) st.cards.push(result.card);
+    if (WRITE_TOOLS.has(block.name)) {
+      st.wroteAnything = true;
+      st.trace.push(traceLine(block.name, block.input || {}, result));
     }
-    // Web search runs on Anthropic's side and can hit its per-call iteration
-    // limit. The paused turn is already on `working`; sending it back as is
-    // resumes it, with no extra user message.
-    if (resp.stop_reason === 'pause_turn') continue;
-    if (resp.stop_reason !== 'tool_use') {
-      if (resp.stop_reason !== 'max_tokens' && !wroteAnything && claimsAction(said)) {
-        if (!ghostRetried) {
-          ghostRetried = true;
-          working.push({ role: 'user', content: 'You described an action but did not call the tool. Call the tool now to actually do it. No prose until it is done.' });
-          continue;
-        }
-        reply = '⚠️ The AI described a change but couldn\'t complete it. Please try again or be more specific.';
-        break;
-      }
-      reply = said || 'Done.';
-      if (resp.stop_reason === 'max_tokens') reply += '\n\n(Cut off. Ask me to continue.)';
-      break;
-    }
+    const { card, ...forModel } = result || {};
+    let body = JSON.stringify(forModel);
+    if (body.length > MAX_RESULT_CHARS) body = body.slice(0, MAX_RESULT_CHARS) + '... [truncated; narrow the query]';
+    st.results.push({ type: 'tool_result', tool_use_id: block.id, content: body, ...(forModel.error ? { is_error: true } : {}) });
+    st.toolIdx++;
+    checkpoint();
+  }
+}
 
-    const results = [];
-    for (const block of resp.content) {
-      if (block.type !== 'tool_use') continue;
-      onProgress?.(progressLabel(block.name, block.input));
-      const result = await execTool(block.name, block.input, ctx);
-      if (result?.card) cards.push(result.card);
-      if (WRITE_TOOLS.has(block.name)) wroteAnything = true;
-      if (WRITE_TOOLS.has(block.name)) trace.push(traceLine(block.name, block.input || {}, result));
-      const { card, ...forModel } = result || {};
-      let body = JSON.stringify(forModel);
-      if (body.length > MAX_RESULT_CHARS) body = body.slice(0, MAX_RESULT_CHARS) + '... [truncated; narrow the query]';
-      results.push({ type: 'tool_result', tool_use_id: block.id, content: body, ...(forModel.error ? { is_error: true } : {}) });
-    }
-    working.push({ role: 'user', content: results });
-
-    if (step === MAX_STEPS - 1) {
-      reply = (said ? said + '\n\n' : '') + 'That took more steps than I allow in one message. Say "keep going" and I will pick it up.';
-    }
+export async function runAgentMessage({
+  priorMsgs, text, photos, userLabel, ctx, onProgress,
+  // Resume support (v1.92.0). `userId` enables checkpointing at all; without
+  // it the loop behaves exactly as it did before. `resume` is a checkpoint
+  // from src/agentResume.js to continue instead of starting a new turn.
+  resume = null, userId = null, surface = 'agent', signal = null,
+}) {
+  let st;
+  if (resume) {
+    st = {
+      ...resume,
+      cards: resume.cards || [],
+      trace: resume.trace || [],
+      results: resume.results || [],
+      toolBlocks: resume.toolBlocks || [],
+    };
+  } else {
+    const agentCtx = contextBlock(userLabel);
+    const content = [...imageBlocks(photos), { type: 'text', text: agentCtx + (text || '(see attached photo)') }];
+    // Append-only within the message: every model call re-sends this array with
+    // the previous response and tool results added on the end, unmodified, which
+    // is what keeps the model's own reasoning valid between steps.
+    const photoBudget = Math.max(0, PHOTO_REPLAY_MAX - (photos || []).length);
+    st = {
+      turnId: newTurnId(),
+      text: text || '',
+      agentCtx,
+      working: [...buildHistory(priorMsgs, ctx.cleanText, photoBudget), { role: 'user', content }],
+      cards: [],
+      trace: [],
+      wroteAnything: false,
+      ghostRetried: false,
+      said: '',
+      photoCount: (photos || []).length,
+      step: 0,
+      phase: 'model',   // 'model' = about to call the model; 'tools' = mid tool run
+      toolBlocks: [],
+      toolIdx: 0,
+      results: [],
+    };
   }
 
-  // Admin-only AI chat history (migration 132). Fire and forget.
-  logAiChat({ surface: 'agent', prompt: text, reply, actions: trace.length ? trace : null, photos: (photos || []).length, model: 'claude-opus-5-5' });
-  return { reply, cards, trace: trace.join('; '), agentCtx };
+  const checkpoint = () => { if (userId) saveCheckpoint(userId, surface, st); };
+  const finish = (replyText) => {
+    if (userId) clearCheckpoint(userId, surface);
+    // Admin-only AI chat history (migration 132). Fire and forget.
+    logAiChat({ surface, prompt: st.text, reply: replyText, actions: st.trace.length ? st.trace : null, photos: st.photoCount, model: 'claude-opus-5-5' });
+    return { reply: replyText, cards: st.cards, trace: st.trace.join('; '), agentCtx: st.agentCtx, turnId: st.turnId };
+  };
+
+  checkpoint();
+
+  try {
+    for (; st.step < MAX_STEPS; st.step++) {
+      if (st.phase === 'model') {
+        onProgress?.(st.step === 0 ? 'Thinking' : 'Working');
+        const resp = await callModel(st.working, { signal });
+        st.working.push({ role: 'assistant', content: resp.content || [] });
+        st.said = (resp.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
+        checkpoint();
+
+        if (resp.stop_reason === 'refusal') return finish(st.said || 'I can\'t help with that one.');
+        // Web search runs on Anthropic's side and can hit its per-call iteration
+        // limit. The paused turn is already on `working`; sending it back as is
+        // resumes it, with no extra user message.
+        if (resp.stop_reason === 'pause_turn') continue;
+        if (resp.stop_reason !== 'tool_use') {
+          if (resp.stop_reason !== 'max_tokens' && !st.wroteAnything && claimsAction(st.said)) {
+            if (!st.ghostRetried) {
+              st.ghostRetried = true;
+              st.working.push({ role: 'user', content: 'You described an action but did not call the tool. Call the tool now to actually do it. No prose until it is done.' });
+              checkpoint();
+              continue;
+            }
+            return finish('⚠️ The AI described a change but couldn\'t complete it. Please try again or be more specific.');
+          }
+          let out = st.said || 'Done.';
+          if (resp.stop_reason === 'max_tokens') out += '\n\n(Cut off. Ask me to continue.)';
+          return finish(out);
+        }
+
+        st.phase = 'tools';
+        st.toolBlocks = (resp.content || [])
+          .filter(b => b.type === 'tool_use')
+          .map(b => ({ id: b.id, name: b.name, input: b.input }));
+        st.toolIdx = 0;
+        st.results = [];
+        checkpoint();
+      }
+
+      // Tools phase, reached either from the model call above or straight from
+      // a resumed checkpoint that was taken part-way through it.
+      await runToolsFrom(st, ctx, onProgress, checkpoint);
+      st.working.push({ role: 'user', content: st.results });
+      const saidThisStep = st.said;
+      st.phase = 'model';
+      st.toolBlocks = [];
+      st.toolIdx = 0;
+      st.results = [];
+
+      if (st.step === MAX_STEPS - 1) {
+        return finish((saidThisStep ? saidThisStep + '\n\n' : '') + 'That took more steps than I allow in one message. Say "keep going" and I will pick it up.');
+      }
+      checkpoint();
+    }
+
+    return finish('Done.');
+  } catch (err) {
+    // A dropped connection keeps its checkpoint so the turn can be picked back
+    // up. Anything else is a real failure: clear it, or every reopen would
+    // retry the same broken turn until it ages out.
+    if (!err?.resumable && userId) clearCheckpoint(userId, surface);
+    throw err;
+  }
 }

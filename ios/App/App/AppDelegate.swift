@@ -81,11 +81,54 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
         }.resume()
     }
 
+    // ─── Letting a Lisa turn finish after the app is backgrounded ───────────
+    //
+    // Lisa's chat loop runs inside the WebView (see src/aiAgent.js for why her
+    // tools have to execute there). When the app goes to the background iOS
+    // suspends the process, which orphans the in-flight request to /api/ai and
+    // strands the turn part-way. A background task assertion asks iOS to let
+    // the process keep running a little longer instead of suspending it at
+    // once, so a model call that was nearly done can land and be checkpointed.
+    //
+    // Deliberately best-effort. iOS decides the allowance, typically around
+    // thirty seconds, can revoke it at any time, and grants nothing at all
+    // under memory pressure. This is not a way to run work in the background
+    // and must not be treated as one. The actual recovery is the checkpoint in
+    // src/agentResume.js, which works with or without this.
+    //
+    // No UIBackgroundModes entry is needed in Info.plist: a finish-my-work
+    // assertion is not a declared background mode.
+    private var lisaBgTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func endLisaBgTask() {
+        guard lisaBgTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(lisaBgTask)
+        lisaBgTask = .invalid
+    }
+
     func applicationWillResignActive(_ application: UIApplication) {}
-    func applicationDidEnterBackground(_ application: UIApplication) {}
-    func applicationWillEnterForeground(_ application: UIApplication) {}
-    func applicationDidBecomeActive(_ application: UIApplication) {}
-    func applicationWillTerminate(_ application: UIApplication) {}
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        // Never leak a previous assertion; iOS kills the app for that.
+        endLisaBgTask()
+        lisaBgTask = application.beginBackgroundTask(withName: "LisaTurn") { [weak self] in
+            // Expiration handler. iOS calls this when the time is up and the
+            // task MUST be ended here or the app is terminated.
+            self?.endLisaBgTask()
+        }
+    }
+
+    func applicationWillEnterForeground(_ application: UIApplication) {
+        endLisaBgTask()
+    }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        endLisaBgTask()
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        endLisaBgTask()
+    }
 
     func application(_ app: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
         return ApplicationDelegateProxy.shared.application(app, open: url, options: options)

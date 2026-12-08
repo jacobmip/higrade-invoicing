@@ -235,10 +235,14 @@ expect before replacing it, and abort rather than guess.
 
 ### Native code touched
 - `ios/App/App/AppDelegate.swift` — APNs registration. Requests `.alert + .sound + .badge`, calls `application.registerForRemoteNotifications()`, and POSTs the device token to `https://higrade-invoicing.vercel.app/api/register-device` on registration. Also forwards events to the `@capacitor/push-notifications` plugin via `NotificationCenter` posts.
+- `ios/App/App/AppDelegate.swift` — **background task assertion for Lisa's chat (v1.94.0).** `applicationDidEnterBackground` opens a `beginBackgroundTask(withName: "LisaTurn")` assertion and every foreground/terminate path ends it. Lisa's chat loop runs in the WebView (`src/aiAgent.js`), so backgrounding the app suspends the process and orphans the in-flight request to `/api/ai`; the assertion asks iOS not to suspend immediately, giving a nearly-finished model call time to land and be checkpointed.
+  - **Best-effort only.** iOS sets the allowance (usually around 30 seconds), may revoke it at any moment, and grants nothing under memory pressure. It is not a way to run background work. The real recovery is the localStorage checkpoint in `src/agentResume.js`, which works with or without this, and on the web where none of this exists.
+  - **This is the one part of v1.94.0 that a web deploy does not ship.** It needs `npm run ios` and a rebuild from Xcode onto the phone. Until then Layers 1 and 3 are live and this is inert.
+  - No `Info.plist` change: a finish-my-work assertion is not a declared background mode.
 
 ### Required Xcode capabilities
 - **Push Notifications** (must be added in Signing & Capabilities)
-- **Background Modes → Remote notifications** (only if silent pushes are needed)
+- **Background Modes → Remote notifications** (only if silent pushes are needed; the `LisaTurn` assertion above does *not* need it)
 
 ### Build / run
 ```bash
