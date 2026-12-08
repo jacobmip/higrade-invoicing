@@ -1,5 +1,16 @@
 # HI Grade Invoicing — Changelog
 
+## v1.94.1 — 2026-12-08
+
+- **Docs fix: push notifications have never worked, and CLAUDE.md implied they did.** No code change. Verified against the live database and the Xcode project while setting up the iOS build:
+  - `public.device_tokens` does not exist. Migration 011 creates it but was never applied; 015 shipped `notifications` alone on purpose, saying so in its own header. So `/api/register-device` has failed silently on every call, and every push from `_lib/notify.js` (payments, invoice opens, signed estimates) has been a no-op.
+  - No APNs credentials are configured anywhere, and the Xcode project requests no push entitlement (no `.entitlements`, no `CODE_SIGN_ENTITLEMENTS`), so a device build could not register either.
+  - APNs also requires the paid Apple Developer Program; a free Personal Team cannot create a push-enabled App ID.
+  - CLAUDE.md listed `device_tokens` among the existing tables and APNs among the configured integrations. `PUSH_SETUP.md` has described the work as unfinished since July, but nothing cross-referenced it. v1.94.0's `ai-notify.js` was written on the assumption the rail worked.
+  - Every affected entry in CLAUDE.md now carries the warning, with the four blockers listed in one place next to `_lib/notify.js`.
+- **`ios/App/Podfile`**: `cap sync` added the missing `CapacitorPushNotifications` pod. The plugin has been in `package.json` without a Podfile entry, more evidence the native push path was never completed. Full iOS build verified (`xcodebuild`, iPhone 17 simulator, BUILD SUCCEEDED), which also compiles v1.94.0's `AppDelegate.swift` background-task change for the first time.
+- Note: Jake opens the app from the **home-screen PWA**, not the native build, so v1.94.0's Layer 1 (resumable chat) is what actually fixes the phone-lock bug and it was already live. The Xcode/AppDelegate layer does not apply to a PWA install.
+
 ## v1.94.0 — 2026-12-07
 
 - **Lisa's chat survives the phone locking.** Her reply loop runs in the browser, so locking the phone or switching apps mid-question used to kill the in-flight request and strand the whole turn behind a spinner that never resolved. The answer was gone and the question had to be re-asked. Now the turn checkpoints itself as it goes and picks up where it left off.
