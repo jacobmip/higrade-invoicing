@@ -8,9 +8,15 @@
 //
 // Edge runtime on purpose. The project sits exactly at the Vercel Hobby cap of
 // 12 nodejs functions, and a thirteenth breaks every deploy at "Deploying
-// outputs" with no error line. Edge routes are not counted, which is also why
-// the APNs signing lives in api/_lib/push-edge.js rather than reusing
-// api/_lib/notify.js (that one needs node:crypto).
+// outputs" with no error line. Edge routes are not counted.
+//
+// TRANSPORT IS TELEGRAM, NOT APNs. This shipped in v1.94.0 calling
+// api/_lib/push-edge.js, which was wasted work: APNs has never functioned in
+// this app and cannot without the paid Apple Developer Program, and Jake opens
+// the app from the home-screen PWA rather than a native install, so a device
+// push would not reach him anyway. Telegram costs nothing, already reaches his
+// lock screen, and is not tied to one device, so it also works from the desktop
+// browser. See api/_lib/telegram.js and the push warning in CLAUDE.md.
 //
 // AUTH: this needs a real signed-in Supabase user, verified against GoTrue on
 // every call. Unlike /api/ai next door, it is not open. An unauthenticated
@@ -19,7 +25,7 @@
 // short preview of Lisa's own reply is accepted from the client, capped and
 // stripped of newlines.
 
-import { pushToAllDevices } from './_lib/push-edge.js';
+import { sendTelegram } from './_lib/telegram.js';
 
 export const config = { runtime: 'edge' };
 
@@ -92,13 +98,10 @@ export default async function handler(req) {
     ? 'A task stopped part-way. Open the app to pick it up.'
     : 'Your answer is ready in the app.';
 
-  const push = await pushToAllDevices({
-    title,
-    body: preview || fallback,
-    data: { type: 'lisa_turn', kind },
-  });
+  // One message, not a title and a body as two notifications.
+  const result = await sendTelegram(`${title}\n${preview || fallback}`);
 
-  // A skipped push (no APNs env, no registered device) is not an error worth
-  // showing in the chat. The client fires this and forgets.
-  return json({ ok: true, ...push });
+  // A send that did not go out is not an error worth surfacing in the chat; the
+  // client fires this and forgets. It is logged inside sendTelegram either way.
+  return json({ ok: true, ...result });
 }

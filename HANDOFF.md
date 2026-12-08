@@ -240,7 +240,7 @@ expect before replacing it, and abort rather than guess.
   - **This is the one part of v1.94.0 that a web deploy does not ship.** It needs `npm run ios` and a rebuild from Xcode onto the phone. Until then it is inert.
   - **It does not apply to how Jake actually uses the app.** He opens it from the home-screen PWA, not a native install (confirmed 2026-12-08), so nothing here reaches him and the resumable chat in `src/agentResume.js` is what fixes the phone-lock bug. Code verified to compile: `xcodebuild -workspace App.xcworkspace -scheme App -destination "platform=iOS Simulator,name=iPhone 17"` succeeds.
   - Signing is **not** configured: no `DEVELOPMENT_TEAM` in `project.pbxproj` (never committed) and no provisioning profiles on the Mac. A device build needs the Team picked once in Signing & Capabilities. A free Apple ID can sign this app (it requests no entitlements) but its builds expire after 7 days.
-  - **v1.94.0 Layer 3 (`/api/ai-notify`) delivers nothing**, because APNs has never worked at all — see the push warning in CLAUDE.md. Telegram is the free replacement transport.
+  - **v1.94.0 Layer 3 (`/api/ai-notify`) delivered nothing** because APNs has never worked at all. Fixed in v1.95.0: it now sends through `api/_lib/telegram.js`, which is the one place in the app that reaches Jake and the transport every new notification should use. Do not add a new APNs caller. See the push warning in CLAUDE.md.
   - No `Info.plist` change: a finish-my-work assertion is not a declared background mode.
 
 ### Required Xcode capabilities

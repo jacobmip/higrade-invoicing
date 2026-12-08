@@ -1,12 +1,23 @@
 // /api/_lib/notify.js — server-side notification fan-out.
 //
-// Two responsibilities:
+// Three responsibilities:
 //   1. insertNotification(): write a row into the public.notifications table
 //      so the bell icon in the web/Capacitor app shows it.
-//   2. pushToAllDevices(): grab every registered APNs token and send a
-//      silent-or-alert push so the phone wakes the user.
+//   2. sendTelegram() (api/_lib/telegram.js): the transport that actually
+//      reaches Jake's phone. This is the one that works.
+//   3. pushToAllDevices(): APNs. DEAD CODE, kept only so it starts working if
+//      the push stack is ever finished. See the warning below.
 //
-// The combined helper notifyAll() does both. Callers pass a single payload
+// *** APNs HAS NEVER DELIVERED A SINGLE NOTIFICATION — verified 2026-12-08. ***
+// public.device_tokens does not exist (migration 011 was never applied), no
+// APNs credentials are configured, the Xcode project requests no push
+// entitlement, and APNs requires the paid Apple Developer Program. So from the
+// day this file was written until v1.94.1 every payment, invoice-open and
+// signed-estimate alert was dropped in silence. The bell icon inside the app
+// worked; nothing ever reached the lock screen. Telegram was added in v1.94.1
+// as the free transport that does. Full detail in CLAUDE.md.
+//
+// The combined helper notifyAll() does all three. Callers pass a single payload
 // object — see paypal-webhook.js / paypal-capture-order.js for usage.
 //
 // Required env vars:
@@ -22,6 +33,8 @@
 // notification still gets written to the table so the in-app bell works
 // regardless. This means you can ship the table + UI today and turn on
 // real push later by dropping a key into Vercel env.
+
+import { sendTelegram } from './telegram.js';
 
 import crypto from 'node:crypto';
 
@@ -207,6 +220,13 @@ async function deleteDeviceToken(token) {
 }
 
 export async function pushToAllDevices({ title, body, data }) {
+  // Nothing is configured, so there is nothing to send and no point asking
+  // Supabase for a table that does not exist. Without this guard every single
+  // notification logged a PGRST205 error, which is noise that hid the real
+  // problem for months.
+  if (!process.env.APNS_KEY_ID || !process.env.APNS_KEY_P8) {
+    return { sent: 0, skipped: 0, total: 0, disabled: true };
+  }
   const tokens = await listDeviceTokens();
   if (!tokens.length) return { sent: 0, skipped: 0 };
   const results = await Promise.all(
@@ -228,9 +248,15 @@ export async function pushToAllDevices({ title, body, data }) {
   return { sent, skipped, total: tokens.length };
 }
 
-// One-call helper used by webhooks/endpoints.
-export async function notifyAll({ type, title, body, invoiceId, data }) {
+// One-call helper used by webhooks/endpoints. Writes the bell row, sends the
+// Telegram message, and attempts the (currently dead) APNs push.
+//
+// One message, not a stream: title and body go out as a single Telegram send,
+// never as two. `silent: true` delivers without a sound for something that can
+// wait until he next picks up the phone.
+export async function notifyAll({ type, title, body, invoiceId, data, silent = false }) {
   const row = await insertNotification({ type, title, body, invoiceId, data });
+  const telegram = await sendTelegram(`${title}\n${body}`, { silent });
   const push = await pushToAllDevices({ title, body, data: { type, invoiceId, ...(data || {}) } });
-  return { notification: row, push };
+  return { notification: row, telegram, push };
 }

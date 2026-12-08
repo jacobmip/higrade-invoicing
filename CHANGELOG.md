@@ -1,5 +1,18 @@
 # HI Grade Invoicing — Changelog
 
+## v1.95.0 — 2026-12-08
+
+- **Notifications actually arrive now, over Telegram instead of Apple push.** New `api/_lib/telegram.js` is the one place in the app that reaches Jake, mirroring `AI-OS/scripts/notify.sh` on the Mac side. Free, no Apple Developer enrolment, and not tied to one device or app install, so it works from the home-screen PWA, the desktop browser and any server route. No node builtins, so edge routes can import it.
+  - **`/api/ai-notify` delivers for the first time.** v1.94.0 shipped it calling `_lib/push-edge.js`, which could never have worked. Title and preview now go out as one message, not two.
+  - **Payment, invoice-open and signed-estimate alerts are fixed.** `notifyAll()` in `_lib/notify.js` now sends a Telegram message alongside the bell row. Every one of those alerts had been silently dropped since the file was written, because APNs has never functioned: `public.device_tokens` does not exist, no APNs credentials are set, the Xcode project requests no push entitlement, and APNs needs the paid Apple Developer Program.
+  - `pushToAllDevices()` returns `{disabled:true}` immediately when `APNS_KEY_ID`/`APNS_KEY_P8` are unset, instead of asking Supabase for a missing table on every notification. That PGRST205 on every send is what hid the dead rail for months.
+  - Credentials resolve from `TELEGRAM_TOKEN`/`TELEGRAM_CHAT_ID` env first, then `settings.telegram_bot_token`/`settings.telegram_chat_id`, which were populated and verified against Telegram's `getMe` on 2026-12-08. Keeping them in Supabase as well as the Vercel dashboard means they can be verified and rotated from any machine; the dashboard cannot be read from a laptop, which is why the APNs gap went unnoticed so long.
+  - **Checks the response body for `ok === true`, never just the HTTP status.** Telegram answers a bad token or wrong chat id with `{"ok":false}`, and a 200 can carry it too. `notify.sh` carries the same warning because curl's exit code reported those failures as success. Truncates at 4096 characters, because Telegram rejects a longer message outright rather than trimming it. Never logs the send URL, which contains the bot token. Never throws, so a failed notification cannot take down the payment handler that triggered it.
+  - 13 new tests (`test/telegram.test.mjs`) covering each of those, including that the token never reaches a log line or a return value. Verified end to end by sending a real message through the production code path with no env vars set, so the Supabase fallback was exercised.
+- `api/_lib/push-edge.js` is now orphaned; nothing imports it. Kept because the Web Crypto ES256 signer is correct and tested, so finishing Apple push later would be wiring rather than a rewrite.
+- Known duplication left alone: `stripe-webhook.js`, `_lib/convert-estimate.js` and `_lib/lead-estimate.js` each still have their own inline Telegram fetch with the same hardcoded chat id, and each trusts the HTTP status rather than the body. Documented in CLAUDE.md to migrate when next touched.
+- Node function count unchanged at 12 of the Vercel Hobby cap.
+
 ## v1.94.1 — 2026-12-08
 
 - **Docs fix: push notifications have never worked, and CLAUDE.md implied they did.** No code change. Verified against the live database and the Xcode project while setting up the iOS build:
