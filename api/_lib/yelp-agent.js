@@ -26,7 +26,7 @@ import { telegramNotify } from './convert-estimate.js';
 import { promisedFollowUp } from './promises.js';
 import { notifyAll } from './notify.js';
 import { sentEstimates, sentEstimatesPrompt, bookOnEstimate } from './estimate-booking.js';
-import { cleanStyle, checkPrices, scrubOwner, styleFlags, claimsBooking, asksToMove } from './lisa-guards.js';
+import { cleanStyle, checkPrices, scrubOwner, styleFlags, claimsBooking, asksToMove, continuesMove, partOfDay } from './lisa-guards.js';
 import { estimateJob, estimatePrompt, estimateNote, PRICE_ASK } from './estimate-agent.js';
 import { lisaIdentity, lisaSoul } from './lisa-soul.js';
 import { serviceFees, serviceFeeRule } from './service-fees.js';
@@ -508,10 +508,17 @@ export async function draftYelpReply(p) {
   // is not asking to move it. With no list Lisa named days herself, two of
   // them in a blocked week (Jay Okada by text, 2026-12-08; same rule here).
   // The day they are turning down is not one of the days to look at first.
-  const movingVisit = !!row.estimate_id && asksToMove(message);
+  // An answer to our own "what other time works?" is part of the move too,
+  // and the day it builds on can be in their message before (text, Jay Okada,
+  // 2026-12-08: "Afternoon be ok" got "You're set" for the visit he was moving).
+  const ourLastText = String([...messages].reverse().find((m) => m.role === 'business')?.text || '');
+  const continuing = !!row.estimate_id && !asksToMove(message) && continuesMove(ourLastText);
+  const movingVisit = !!row.estimate_id && (asksToMove(message) || continuing);
+  // `messages` already ends with this message (pushed above).
+  const recentIn = continuing ? messages.filter((m) => m.role === 'consumer').slice(-3).map((m) => m.text || '').join('\n') : message;
   const bookedDays = visits.map((v) => String(v.start || '').slice(0, 10));
   const slots = row.estimate_id && !movingVisit ? []
-    : await openSlots({ prefer: movingVisit ? moveDates(message, bookedDays) : requestedDates(message) }).catch(() => []);
+    : await openSlots({ prefer: movingVisit ? moveDates(recentIn, bookedDays) : requestedDates(message), part: partOfDay(message), skip: movingVisit ? bookedDays : [] }).catch(() => []);
 
   // Everything ever said with this customer on texts, calls and email, every
   // number on their record, no time limit (Jake, 2026-11-14). The Yelp thread

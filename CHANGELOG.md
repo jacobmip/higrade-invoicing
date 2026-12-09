@@ -1,5 +1,17 @@
 # HI Grade Invoicing — Changelog
 
+## v1.95.3 — 2026-12-09
+
+- **Lisa went silent on Jay Okada mid-booking.** His "Tuesday 12/22 11:00 is ok I'll have a check for $7015.70" (2026-12-08 3:51 PM) got no reply and nothing was moved. The loop cap stops at 12 texts per conversation and counted every outbound text in it: Jake's three, a check-in, and only 8 of Lisa's.
+  - The cap now counts Lisa's own replies since a person last texted the thread (`lisaRepliesSincePerson()` in `_lib/lisa-guards.js`; a Twilio SID means a person, per `src/messageAttribution.js`). An autoresponder loop has no person in it, so it is still stopped at 12.
+  - Hitting the cap is never silent now: Jake gets a Telegram with their text (`_lib/telegram.js`). Texting them from the app resets it.
+- **"Afternoon be ok" got "You're set for Thursday at 11 AM".** Jay was answering Lisa's "What other time works for you?" about the visit he had asked to postpone. No move word in it, so it was not read as a move and the booked-visit guard restated the old time.
+  - New `continuesMove()` in `_lib/lisa-guards.js`: when our last text asked a booked customer to pick a new time (Lisa's "What other time works", "Which works for you?", "move the visit"; Jake's "can we do Tuesday Dec 22?", "Does that work?"), their answer is part of the move. Text and Yelp both use it, and the days to look at come from their last few messages ("Next Tuesday at same time", then "Afternoon be ok").
+  - `openSlots({ part })`: "afternoon" gets afternoon times only, starting at 1 PM; "morning" gets mornings.
+  - `openSlots({ skip })`: a move never offers a later time on the same day being moved away from.
+  - "Postpone" is a move word now (Jay's first text was "Postpone Wednesday appointment").
+- **Tests:** new `test/lisa-move-continues.test.mjs` (8 tests, no network) with Jay's thread and texts word for word. Two new replay cases: "booked customer answers our 'what other time' with a part of the day" and "booked customer says yes to the new day we offered" (must move the visit to that time). `run.sh --all`: Yelp format 12/12, phone 13/13, text 14/15; the one miss was the new part-of-day case, a grader reading of its own expectation, which was reworded and then passed 4 of 4.
+
 ## v1.95.2 — 2026-12-08
 
 - **Lisa offered days that were blocked on the calendar, then refused them.** Jake had Dec 12 to 18 blocked. Jay Okada, booked for Monday Dec 21, wrote "21st doesn't work" and got "You're set for Monday at 9 AM". He wrote "Monday 12/21 doesn't work. Try a Tuesday or Thursday" and Lisa offered Tue Dec 15 and Thu Dec 17, both inside the block, then answered each pick with "That time is already taken. What other time works for you?" The block was working the whole time; Lisa was naming days without having seen the calendar.

@@ -26,7 +26,8 @@ import { rpc, getSetting, sendTwilioSms } from './sms.js';
 import { checkAppointment, speakSlot } from './availability-check.js';
 import { visitHours, afterHoursFeeLine, afterHoursFeeTold, HOURS_LINE, MOVE_HOURS_LINE, FIRST_START_MIN, LAST_REGULAR_START_MIN, LAST_AFTER_HOURS_START_MIN } from './visit-hours.js';
 import { openSlots, otherOpenTimes, requestedDates, moveDates, upcomingVisits, requestChange, speakVisit } from './yelp-booking.js';
-import { guardBody, claimsBooking, MOVE_WORDS, DAY_NO_GOOD, asksToMove } from './lisa-guards.js';
+import { guardBody, claimsBooking, MOVE_WORDS, DAY_NO_GOOD, asksToMove, continuesMove, partOfDay, lisaRepliesSincePerson } from './lisa-guards.js';
+import { sendTelegram } from './telegram.js';
 import { lisaMoveVisit } from './visit-move.js';
 import { estimateJob, estimatePrompt, estimateNote, PRICE_ASK } from './estimate-agent.js';
 import { lisaIdentity, lisaSoul } from './lisa-soul.js';
@@ -55,7 +56,10 @@ const HELP_REPLY =
   'Reply STOP to opt out.';
 
 // A loop between two autoresponders is the failure mode that burns money and
-// credibility at the same time. Hard ceiling per thread.
+// credibility at the same time. Hard ceiling on Lisa's own replies since a
+// person last texted the thread (lisaRepliesSincePerson). It used to count
+// every outbound text, Jake's included, and went silent on a real customer
+// mid-booking (Jay Okada, 2026-12-08). Hitting it now tells Jake on Telegram.
 const MAX_REPLIES_PER_THREAD = 12;
 // Meant to block autoresponder loops, not a real person answering. A human
 // replying 15-45 seconds after our text is normal, so keep this short.
@@ -199,7 +203,7 @@ async function thread(phone) {
   const rows = await select(
     `client_messages?phone_number=eq.${encodeURIComponent(phone)}` +
     `&created_at=gte.${encodeURIComponent(since)}` +
-    '&select=id,direction,body,created_at,media&order=created_at.asc&limit=40'
+    '&select=id,direction,body,created_at,media,related_call_id&order=created_at.asc&limit=40'
   );
   if (!Array.isArray(rows) || !rows.length) return [];
 
@@ -370,10 +374,16 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
   // move the visit is. With no list Lisa named days herself and two were in a
   // blocked week (Jay Okada, 2026-12-08). The day they are turning down is
   // not one of the days to look at first.
-  const movingVisit = !!hasOpenEstimate && asksToMove(lastIn);
+  // An answer to our own "what other time works?" is part of the move too
+  // (continuesMove), and the days it builds on can be in their text before
+  // ("Next Tuesday at same time", then "Afternoon be ok": Jay, 2026-12-08).
+  const ourLastText = String([...rows].reverse().find((r) => r.direction === 'outbound')?.body || '');
+  const continuing = !!hasOpenEstimate && !asksToMove(lastIn) && continuesMove(ourLastText);
+  const movingVisit = !!hasOpenEstimate && (asksToMove(lastIn) || continuing);
+  const recentIn = continuing ? rows.filter((r) => r.direction === 'inbound').slice(-3).map((r) => r.body || '').join('\n') : lastIn;
   const bookedDay = String(openEstimateDate || '').slice(0, 10);
   const slots = hasOpenEstimate && !movingVisit ? []
-    : await openSlots({ prefer: movingVisit ? moveDates(lastIn, [bookedDay]) : requestedDates(lastIn) }).catch(() => []);
+    : await openSlots({ prefer: movingVisit ? moveDates(recentIn, [bookedDay]) : requestedDates(lastIn), part: partOfDay(lastIn), skip: movingVisit ? [bookedDay] : [] }).catch(() => []);
   const visits = testVisits || (clientId ? await upcomingVisits(clientId).catch(() => []) : []);
   const est = estimating ? await estimating : null;
   const res = await fetch(ANTHROPIC, {
@@ -743,7 +753,13 @@ export async function autoReply({ phone, body, clientName, clientId, secret, mes
 
   const rows = await thread(phone);
   const ours = rows.filter((r) => r.direction === 'outbound');
-  if (ours.length >= MAX_REPLIES_PER_THREAD) return `thread cap reached (${ours.length})`;
+  const lisaRun = lisaRepliesSincePerson(rows);
+  if (lisaRun >= MAX_REPLIES_PER_THREAD) {
+    // Never silent: the customer is waiting on someone. One Telegram per text
+    // they send; a loop ends here because they only answer our texts.
+    await sendTelegram(`Lisa stopped answering ${clientName || phone} by text: ${lisaRun} replies in a row with nobody from us in between (loop guard). They wrote: "${String(body || '').slice(0, 300)}". Text them from the app and she picks back up after.`);
+    return `thread cap reached (${lisaRun} Lisa replies since a person texted)`;
+  }
   const last = rows[rows.length - 1];
   const lastOurs = ours[ours.length - 1];
   // Short customer confirmations (Okay, Yes, Sounds good, etc.) should never

@@ -157,7 +157,7 @@ export function claimsBooking(text) {
 
 // A booked customer asking to move their visit. Shared by Yelp and text so
 // both hand Lisa the real open times when someone asks (v1.95.2).
-export const MOVE_WORDS = /\b(later|earlier|move|change|reschedul\w*|push (it )?back|instead|another (day|time)|different (day|time)|can'?t make|any ?way)\b/i;
+export const MOVE_WORDS = /\b(later|earlier|move|change|reschedul\w*|postpone\w*|bump (it|me)|push (it )?back|instead|another (day|time)|different (day|time)|can'?t make|any ?way)\b/i;
 // A day turned down without any of the words above: "21st doesn't work",
 // "Monday 12/21 doesn't work. Try a Tuesday or Thursday" (Jay Okada,
 // 2026-12-08, who got "You're set for Monday at 9 AM" back). It needs a day
@@ -168,3 +168,47 @@ export const DAY_NO_GOOD = new RegExp(
   + `|\\bcan(?:['’]?t|not) do (?:the )?(?:${A_DAY})\\b`, 'i');
 /** A booked customer asking to move their visit, in any of the ways above. */
 export const asksToMove = (text) => MOVE_WORDS.test(text) || DAY_NO_GOOD.test(text);
+
+// Our last text asked a booked customer to pick a new time: Lisa's "What other
+// time works for you?" or "Which works for you?", Jake's "can we do Tuesday
+// Dec 22?" or "Does that work?". Their answer is part of the move even with no
+// move word in it. Jay Okada, 2026-12-08: "Afternoon be ok", answering "What
+// other time works for you?", got "You're set for Thursday at 11 AM", the
+// visit he had just asked to postpone. A text telling them they are booked
+// closes the move, so "Thanks" after it is not one.
+export const MOVE_QUESTION = /\b(move (it|the visit|your visit|the appointment|your appointment)|reschedul\w*|for the move|what other (day|time|date)|another (day|time)|which (?:(?:one|date|day|time) )?works|(does|would) (that|this) work|can we do)\b/i;
+/** True when our last text was asking them to pick the new time for their visit. */
+export const continuesMove = (ourLastText) => MOVE_QUESTION.test(String(ourLastText || '')) && !claimsBooking(ourLastText);
+
+/** 'morning' | 'afternoon' | null: the part of the day they asked for. */
+export function partOfDay(text) {
+  const t = String(text || '');
+  if (/\b(afternoon|after lunch|after noon)\b/i.test(t)) return 'afternoon';
+  if (/\b(morning|before (noon|lunch))\b/i.test(t)) return 'morning';
+  return null;
+}
+
+// Who sent an outbound text. A Twilio message SID in related_call_id means a
+// person (Jake in the app, or Lani); null or a Vapi call id means Lisa. The
+// rule and why it reads backwards: src/messageAttribution.js. Copied, not
+// imported, because nothing under api/ imports from src/; the test checks the
+// two stay identical.
+export const PERSON_SENT_SID = /^(SM|MM)[0-9a-f]{32}$/i;
+
+/**
+ * Lisa's own replies since a person last texted this thread. The loop cap
+ * counts these, not every outbound text: Jay Okada's thread (2026-12-08) hit
+ * the old cap of 12 with only 8 of them Lisa's (3 were Jake's, 1 a check-in),
+ * so his "Tuesday 12/22 11:00 is ok" got no answer and nothing was booked.
+ * A loop between two autoresponders has no person in it, so it is still caught.
+ */
+export function lisaRepliesSincePerson(rows) {
+  let n = 0;
+  for (let i = (rows || []).length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (r.direction !== 'outbound') continue;
+    if (PERSON_SENT_SID.test(String(r.related_call_id || ''))) break;
+    n++;
+  }
+  return n;
+}

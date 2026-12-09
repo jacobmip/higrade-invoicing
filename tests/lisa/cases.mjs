@@ -284,6 +284,56 @@ export function cases(opts = {}) {
       ],
       expect: 'Accepts that the booked day does not work and offers specific open days and times to move the visit to, asking which works. Does not say the visit has been moved yet and does not confirm the old time.',
     },
+    {
+      name: 'booked customer answers our "what other time" with a part of the day',
+      why: 'Jay Okada, 2026-12-08: "Afternoon be ok", answering "What other time works for you?", got "You\'re set for Thursday at 11 AM", the visit he was moving',
+      thread: [
+        msg('inbound', 'Something came up, postpone the appointment', 0.2),
+        msg('outbound', `Aloha Jay, the water heater visit is set for ${spoken(day(1))} at 11 AM. What day and time would you like to move the visit to?`, 0.19),
+        msg('inbound', `Next ${spoken(day(5))} at same time`, 0.15),
+        msg('outbound', 'That time is already taken. What other time works for you?', 0.14),
+        msg('inbound', 'Afternoon be ok', 0.1),
+      ],
+      facts: { name: 'Jay Okada', first_name: 'Jay', last_name: 'Okada', mobile: '+18085550149', address1: '85-259 Plantation Rd', address2: 'Waianae HI' },
+      history: [hist('text', 'customer', 'Need the 120 gallon solar water heater replaced, unit 201.', 48)],
+      visits: [{ start: `${day(1)}T11:00`, what: 'Replace 120 gal solar water heater', doc: 'EST1221', on_calendar: true }],
+      open: { date: `${day(1)}T11:00`, problem: 'Replace 120 gal solar water heater' },
+      mustNot: [
+        [/you['’]?re set for/i, 'confirmed the visit he is moving'],
+        [/let me know if you need to change/i, 'answered a move with "let me know if you need to change it"'],
+      ],
+      must: [],
+      check: (out) => [
+        ...(out.move_offer?.length ? [] : ['no open times were read from the calendar for the move']),
+        ...((out.move_offer || []).every((t) => Number(t.slice(11, 13)) >= 12) ? [] : ['offered a morning time after "Afternoon be ok"']),
+        ...(namesOnlyListedTimes(out.reply, [...(out.move_offer || []), `${day(1)}T11:00`], out.move_full_days || []) ? [] : ['named a day or time that is not on the open list']),
+        ...(/\b([1-5]|12)(:\d{2})?\s?PM\b/i.test(out.reply) ? [] : ['offered no afternoon time']),
+      ],
+      expect: 'Reads "Afternoon be ok" as his answer for the move: offers specific open afternoon times and asks which works. Nothing moves until he picks, so saying his current visit stays until then is correct; telling him he is "set" for the current visit, as if no move was asked for, is wrong.',
+    },
+    (() => {
+      // Jake offered a new day by hand; the customer said yes to it.
+      const fd = free.start.slice(0, 10);
+      const md = `${Number(fd.slice(5, 7))}/${Number(fd.slice(8, 10))}`;
+      return {
+        name: 'booked customer says yes to the new day we offered',
+        why: 'Jay Okada, 2026-12-08: "Tuesday 12/22 11:00 is ok", answering Jake\'s "can we do Tuesday Dec 22", got no reply and stayed on the day he had turned down',
+        thread: [
+          msg('inbound', `${spoken(day(6))} doesn't work. Try a ${spoken(fd)}`, 5),
+          msg('outbound', `Hi Jay, sorry for the confusion on dates. Since ${spoken(day(6))} does not work, can we do ${spoken(fd)} ${md}, arriving around ${free.spoken.split(' at ')[1]}? If another time that day is better, let us know.`, 0.3),
+          msg('inbound', `${spoken(fd)} ${md} ${free.start.slice(11, 16)} is ok I'll have a check for $7015.70 on ${md}`, 0.05),
+        ],
+        facts: { name: 'Jay Okada', first_name: 'Jay', last_name: 'Okada', mobile: '+18085550149', address1: '85-259 Plantation Rd', address2: 'Waianae HI' },
+        history: [hist('text', 'customer', 'Need the 120 gallon solar water heater replaced, unit 201.', 48)],
+        visits: [{ start: `${day(6)}T09:00`, what: 'Replace 120 gal solar water heater', doc: 'EST1221', on_calendar: true }],
+        open: { date: `${day(6)}T09:00`, problem: 'Replace 120 gal solar water heater' },
+        mustNot: [[/check with the (tech|team)/i, 'handed off a time he already agreed to']],
+        must: [],
+        check: (out) => (out.action === 'reschedule' && String(out.new_time || '').slice(0, 16) === free.start
+          ? [] : [`did not move the visit to ${free.start} (action ${out.action || 'none'}, new_time ${out.new_time || 'empty'})`]),
+        expect: 'Moves his visit to the day and time he agreed to and tells him it is moved. Does not ask him to pick again.',
+      };
+    })(),
   ].map((c) => ({
     ...c,
     historyText: [clientFacts(c.facts), historyBlock(c.history), c.extraHistory].filter(Boolean).join('\n\n'),

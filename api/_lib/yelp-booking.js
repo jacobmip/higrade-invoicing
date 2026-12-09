@@ -241,7 +241,7 @@ export async function requestChange({ phone, action, visitStart, newTime, reason
  * the hour, soonest first.
  * @returns {Promise<Array<{start:string, spoken:string}>>} empty when the calendar could not be read
  */
-export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
+export async function openSlots({ max = 4, days = 3, prefer = [], part = null, skip = [] } = {}) {
   const APP_URL = process.env.APP_URL || 'https://higrade-invoicing.vercel.app';
   const { webhookSecret } = await import('./sms.js');
   const secret = await webhookSecret().catch(() => null);
@@ -249,7 +249,10 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
 
   // Days the customer named come first, so "can you come Thursday?" is
   // answered from Thursday's real calendar, never guessed.
-  const preferred = [...new Set(prefer)].filter(Boolean);
+  // `skip`: the day of a visit being moved. Postponing is never answered with
+  // a later time that same day (replay, 2026-12-09); moveDates already drops it
+  // from the days they named.
+  const preferred = [...new Set(prefer)].filter((d) => d && !skip.includes(d));
   const dates = [...preferred];
   const base = new Date(`${hawaiiNow().iso}T00:00:00Z`);
   // The next `count` weekdays not already on the list, from `from` days out.
@@ -259,7 +262,7 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
     for (let added = 0; added < count && i < reach; i++) {
       const d = new Date(base.getTime() + i * 86400000);
       const iso = d.toISOString().slice(0, 10);
-      if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6 && !dates.includes(iso)) { dates.push(iso); added++; }
+      if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6 && !dates.includes(iso) && !skip.includes(iso)) { dates.push(iso); added++; }
     }
     return i;
   };
@@ -304,12 +307,15 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
         if (s < FIRST_START_MIN) continue;
         const t = `${day.date}T${String(s / 60).padStart(2, '0')}:00`;
         if (s < 12 * 60 && !morning) morning = t;
-        if (s >= 12 * 60 && !afternoon) afternoon = t;
+        // Asked for the afternoon, noon is not it: start the offer at 1 PM.
+        if (s >= (part === 'afternoon' ? 13 : 12) * 60 && !afternoon) afternoon = t;
       }
     }
     const isPreferred = preferred.includes(day.date);
     if (!morning && !afternoon && isPreferred) { fullDays.push(speakVisit(day.date)); fullDates.push(day.date); }
-    for (const t of [morning, afternoon]) if (t) out.push({ start: t, spoken: speakVisit(t), asked: isPreferred });
+    // "Afternoon be ok" gets afternoons only (Jay Okada, 2026-12-08). `part` is partOfDay() in lisa-guards.js.
+    const pick = part === 'afternoon' ? [afternoon] : part === 'morning' ? [morning] : [morning, afternoon];
+    for (const t of pick) if (t) out.push({ start: t, spoken: speakVisit(t), asked: isPreferred });
   }
   // Every opening on a day they asked for, then the soonest others up to max.
   const asked = out.filter((x) => x.asked);
