@@ -22,6 +22,7 @@ import { rpc, getSetting } from './sms.js';
 import { isPlaceholderName } from './known-name.js';
 import { calendarFetch, getCredentials } from './gcal.js';
 import { inBusinessHours, FIRST_START_MIN, LAST_REGULAR_START_MIN, VISIT_MIN } from './visit-hours.js';
+import { DAY_NO_GOOD } from './lisa-guards.js';
 
 // Hours live in ./visit-hours.js now (v1.92.0); re-exported for the callers
 // that import them from here.
@@ -251,13 +252,20 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
   const preferred = [...new Set(prefer)].filter(Boolean);
   const dates = [...preferred];
   const base = new Date(`${hawaiiNow().iso}T00:00:00Z`);
-  for (let i = 0, added = 0; added < days + 1 && i < 10; i++) {
-    const d = new Date(base.getTime() + i * 86400000);
-    const iso = d.toISOString().slice(0, 10);
-    if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6 && !dates.includes(iso)) { dates.push(iso); added++; }
-  }
+  // The next `count` weekdays not already on the list, from `from` days out.
+  // Returns where it stopped, so a second look carries on from there.
+  const addWeekdays = (from, count, reach) => {
+    let i = from;
+    for (let added = 0; added < count && i < reach; i++) {
+      const d = new Date(base.getTime() + i * 86400000);
+      const iso = d.toISOString().slice(0, 10);
+      if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6 && !dates.includes(iso)) { dates.push(iso); added++; }
+    }
+    return i;
+  };
+  const stopped = addWeekdays(0, days + 1, 10);
   const toMin = (t) => Number(t.slice(11, 13)) * 60 + Number(t.slice(14, 16));
-  const results = await Promise.all(dates.map(async (date) => {
+  const readDays = (list) => Promise.all(list.map(async (date) => {
     try {
       const r = await fetch(`${APP_URL}/api/availability?date=${date}`, {
         headers: { 'x-webhook-secret': secret }, signal: AbortSignal.timeout(6000),
@@ -266,10 +274,27 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
       return r.ok && j?.ok && Array.isArray(j.suggested_free_slots) ? { date, slots: j.suggested_free_slots } : null;
     } catch { return null; }
   }));
+  const startsIn = (day) => day.slots.some((w) => {
+    const s = Math.max(Math.ceil(toMin(w.start) / 60) * 60, FIRST_START_MIN);
+    return s + VISIT_MIN <= toMin(w.end) && s <= LAST_REGULAR_START_MIN;
+  });
+  let results = await readDays(dates);
+  // A blocked stretch (Jake off island Dec 12 to 18, 2026) left the usual few
+  // days with nothing to offer, so Lisa had no list and named days herself:
+  // two of them inside the block, each answered "That time is already taken"
+  // (Jay Okada, 2026-12-08). When the calendar was read and fewer than two
+  // days have an opening, look further out for the first days that do. Not
+  // when nothing could be read: that still offers nothing rather than guess.
+  if (results.some(Boolean) && results.filter((d) => d && startsIn(d)).length < 2) {
+    const first = dates.length;
+    addWeekdays(stopped, 8, stopped + 16);
+    results = results.concat(await readDays(dates.slice(first)));
+  }
   // One failed day is skipped; if nothing came back, offer nothing rather
   // than guess (the prompt then asks what day works).
   const out = [];
   const fullDays = [];
+  const fullDates = [];
   for (const day of results.filter(Boolean)) {
     let morning = null, afternoon = null;
     for (const w of day.slots) {
@@ -283,7 +308,7 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
       }
     }
     const isPreferred = preferred.includes(day.date);
-    if (!morning && !afternoon && isPreferred) fullDays.push(speakVisit(day.date));
+    if (!morning && !afternoon && isPreferred) { fullDays.push(speakVisit(day.date)); fullDates.push(day.date); }
     for (const t of [morning, afternoon]) if (t) out.push({ start: t, spoken: speakVisit(t), asked: isPreferred });
   }
   // Every opening on a day they asked for, then the soonest others up to max.
@@ -291,11 +316,32 @@ export async function openSlots({ max = 4, days = 3, prefer = [] } = {}) {
   const rest = out.filter((x) => !x.asked).slice(0, Math.max(0, max - asked.length));
   const slots = [...asked, ...rest];
   slots.fullDays = fullDays;
+  slots.fullDates = fullDates;
   return slots;
 }
 
-/** Weekday dates the customer named ("Thursday", "tomorrow", "11/12"), as YYYY-MM-DD, today onward. */
-export function requestedDates(text) {
+/**
+ * The reply for a time Lisa has to turn down, on any channel: the lead-in plus
+ * two real open times, that day first. A new booking and a move both use it,
+ * so a refused move is never left at "What other time works for you?" with
+ * the customer guessing at the calendar (Jay Okada, 2026-12-08).
+ */
+export async function otherOpenTimes(t, lead) {
+  const day = String(t || '').slice(0, 10);
+  const alt = (await openSlots({ prefer: day ? [day] : [] }).catch(() => []))
+    .filter((x) => x.start !== String(t).slice(0, 16)).slice(0, 2);
+  return alt.length
+    ? `${lead} We do have ${alt.map((x) => x.spoken).join(' or ')} open. Which works for you?`
+    : `${lead} What other day works for you?`;
+}
+
+/**
+ * Weekday dates the customer named ("Thursday", "tomorrow", "11/12"), as YYYY-MM-DD, today onward.
+ * weeks: how many coming occurrences of a named weekday to return. A move
+ * looks at two ("try a Tuesday or Thursday" is rarely about this week), so
+ * Lisa is told when next week's is fully booked instead of suggesting it.
+ */
+export function requestedDates(text, { weeks = 1 } = {}) {
   const t = String(text || '').toLowerCase();
   const today = new Date(`${hawaiiNow().iso}T00:00:00Z`);
   const out = [];
@@ -303,7 +349,7 @@ export function requestedDates(text) {
   names.forEach((n, idx) => {
     if (new RegExp(`\\b${n}s?\\b|\\b${n.slice(0, 3)}\\b`).test(t)) {
       const ahead = (idx - today.getUTCDay() + 7) % 7;
-      out.push(new Date(today.getTime() + ahead * 86400000));
+      for (let w = 0; w < weeks; w++) out.push(new Date(today.getTime() + (ahead + 7 * w) * 86400000));
     }
   });
   if (/\btomorrow\b/.test(t)) out.push(new Date(today.getTime() + 86400000));
@@ -314,6 +360,20 @@ export function requestedDates(text) {
     out.push(d);
   }
   return out.filter((d) => d.getUTCDay() !== 0 && d.getUTCDay() !== 6).map((d) => d.toISOString().slice(0, 10));
+}
+
+/**
+ * The days to look at first for a customer moving a booked visit: the next
+ * two of each weekday they named, without the day they are turning down
+ * ("Monday 12/21 doesn't work. Try a Tuesday or Thursday" is not asking
+ * about Mondays) or the day the visit is on now.
+ * @param {string} text their message
+ * @param {string[]} bookedDays YYYY-MM-DD of their visits
+ */
+export function moveDates(text, bookedDays = []) {
+  const turnedDown = DAY_NO_GOOD.exec(String(text || ''));
+  const no = new Set([...(turnedDown ? requestedDates(turnedDown[0], { weeks: 2 }) : []), ...bookedDays]);
+  return requestedDates(text, { weeks: 2 }).filter((d) => !no.has(d));
 }
 
 // 'YYYY-MM-DDTHH:MM' + minutes, as wall clock (Hawaii has no DST).

@@ -25,8 +25,8 @@ import { otherChannelsBlock, clientFactsBlock } from './client-history.js';
 import { rpc, getSetting, sendTwilioSms } from './sms.js';
 import { checkAppointment, speakSlot } from './availability-check.js';
 import { visitHours, afterHoursFeeLine, afterHoursFeeTold, HOURS_LINE, MOVE_HOURS_LINE, FIRST_START_MIN, LAST_REGULAR_START_MIN, LAST_AFTER_HOURS_START_MIN } from './visit-hours.js';
-import { openSlots, requestedDates, upcomingVisits, requestChange, speakVisit } from './yelp-booking.js';
-import { guardBody, claimsBooking } from './lisa-guards.js';
+import { openSlots, otherOpenTimes, requestedDates, moveDates, upcomingVisits, requestChange, speakVisit } from './yelp-booking.js';
+import { guardBody, claimsBooking, MOVE_WORDS, DAY_NO_GOOD, asksToMove } from './lisa-guards.js';
 import { lisaMoveVisit } from './visit-move.js';
 import { estimateJob, estimatePrompt, estimateNote, PRICE_ASK } from './estimate-agent.js';
 import { lisaIdentity, lisaSoul } from './lisa-soul.js';
@@ -117,8 +117,8 @@ function systemPrompt({ now, clientName, hasOpenEstimate, openEstimateDate, open
   const times = slots?.length
     ? slots.map((x) => `- ${x.spoken} [${x.start}]${x.asked ? ' (a day they asked about)' : ''}`).join('\n')
       + (slots.fullDays?.length ? `\nFully booked, checked just now: ${slots.fullDays.join(', ')}.` : '')
-      + '\nOnly these days were checked. Never say any other day is unavailable: if they want a different day, ask what time works that day and set appointment, the system checks it.'
-    : '(No open times listed. If they want a time, ask what day and time window works for them.)';
+      + '\nOnly these days were checked. Never say any other day is unavailable, and never put forward a day or date that is not on this list as an option: you have not checked it. If they want a different day, ask what time works that day and set appointment, the system checks it.'
+    : '(No open times listed. If they want a time, ask what day and time window works for them. Never offer a day or date of your own: you have not seen the calendar.)';
   return `${lisaIdentity('text')}
 
 Right now it is ${now.weekday}, ${now.pretty} in Hawaii. Today's date is ${now.iso}. Work out every date from that and never guess a year.
@@ -127,7 +127,7 @@ WHO THIS IS
 ${clientName ? `An existing customer: ${firstNameOf(clientName)}. Full name on file: ${clientName}. Greet them by name once and do not ask who they are.` : 'You do not know this person yet. Get their name naturally, not as an interrogation, and not before you know what is wrong.'}
 You already have their phone number: they texted you.
 ${visits?.length ? `Their upcoming visits (Hawaii time):\n${visits.map((v) => `- ${speakVisit(v.start)}${v.what ? `, ${v.what}` : ''} (${v.doc}) [visit_start ${v.start}]`).join('\n')}` : (hasOpenEstimate && openEstimateDate ? `They have a visit SCHEDULED for ${String(openEstimateDate).slice(0, 16).replace('T', ' at ')} Hawaii time.` : '')}
-${hasOpenEstimate ? 'They already have a visit booked: do not book a new one. Confirm it, or move it if they ask.' : ''}
+${hasOpenEstimate ? 'They already have a visit booked: do not book a new one. Confirm it, or move it if they ask. The address and the job are already on that booking: do not ask them to confirm either.' : ''}
 ${!hasOpenEstimate && openEstimateProblem ? `From their phone call, the team already knows the issue is "${openEstimateProblem}"${openEstimateUrgency ? ` (${openEstimateUrgency})` : ''}. Do not ask them to describe it again.` : ''}
 ${history ? `\n${history}\n` : ''}
 OPEN TIMES ON THE CALENDAR (offer these by name, never invent others)
@@ -290,11 +290,60 @@ function parseJson(text) {
  */
 // testRows: a made-up thread for dry runs (nothing is sent from draftReply).
 // A text asking to move a booked visit.
-// WANTS_CHANGE without its clock-time part: words that mean move the visit.
-const MOVE_WORDS = /\b(later|earlier|move|change|reschedul\w*|push (it )?back|instead|another (day|time)|different (day|time)|can'?t make|any ?way)\b/i;
+// MOVE_WORDS, DAY_NO_GOOD and asksToMove (lisa-guards.js) are WANTS_CHANGE
+// without its clock-time part: words that mean move the visit.
 // Words that add work to a booked visit rather than move it.
 const ADDS_WORK = /\b(also|too|as well|while (you'?re|you are) (here|there|at it|out))\b/i;
 export const WANTS_CHANGE = /\b(later|earlier|move|change|reschedul\w*|push (it )?back|instead|another (day|time)|different (day|time)|can'?t make|any ?way)\b|\b\d{1,2}(:\d{2})?\s?(am|pm)\b|\bat \d{1,2}\b/i;
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const WEEKDAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+/**
+ * True when every day and clock time a reply names is one Lisa was handed:
+ * an open time on the list, or the customer's own booked visit. A reply that
+ * offers real open times for a move goes out as written; one naming any other
+ * day or time is still replaced by the booked-visit guard.
+ * @param {string} reply
+ * @param {string[]} times 'YYYY-MM-DDTHH:MM' she may name
+ * @param {string[]} [days] 'YYYY-MM-DD' she may name with no time: the days
+ *   the calendar just showed as fully booked ("Tuesday Dec 15 is full, but...")
+ */
+export function namesOnlyListedTimes(reply, times, days = []) {
+  const known = [...times, ...days].filter(Boolean).map((t) => String(t).slice(0, 16)).map((t) => {
+    const d = new Date(`${t.slice(0, 10)}T00:00:00Z`);
+    const h = Number(t.slice(11, 13)), mm = t.slice(14, 16);
+    return {
+      weekday: WEEKDAYS[d.getUTCDay()],
+      date: `${d.getUTCMonth() + 1}/${d.getUTCDate()}`,
+      clock: t.length < 16 ? null : `${h % 12 === 0 ? 12 : h % 12}${mm === '00' ? '' : ':' + mm}${h < 12 ? 'am' : 'pm'}`,
+      iso: t.slice(0, 10),
+    };
+  });
+  const text = String(reply || '');
+  const has = (key, v) => known.some((k) => k[key] === v);
+  for (const m of text.matchAll(/\b(\d{1,2})(?::(\d{2}))?\s?(AM|PM)\b/gi)) {
+    if (!has('clock', `${Number(m[1])}${m[2] && m[2] !== '00' ? ':' + m[2] : ''}${m[3].toLowerCase()}`)) return false;
+  }
+  // A weekday counts when it is pinned to a time or a date ("Thursday at 11
+  // AM", "Tuesday Dec 22", "Friday morning"). "If a later Tuesday or Thursday
+  // suits you better, tell me the day" offers nothing and is left alone.
+  const pinned = new RegExp(`\\b((?:sun|mon|tues|wednes|thurs|fri|satur)day)\\b(?=,?\\s+(?:at\\s+\\d|\\d|(?:the\\s+)?\\d{1,2}(?:st|nd|rd|th)|(?:${MONTHS.join('|')})[a-z]*\\.?\\s+\\d|morning|afternoon|evening))`, 'gi');
+  for (const m of text.matchAll(pinned)) {
+    if (!has('weekday', m[1].toLowerCase())) return false;
+  }
+  for (const m of text.matchAll(new RegExp(`\\b(${MONTHS.join('|')})[a-z]*\\.? (\\d{1,2})\\b`, 'gi'))) {
+    const mon = MONTHS.findIndex((x) => x.toLowerCase() === m[1].slice(0, 3).toLowerCase()) + 1;
+    if (!has('date', `${mon}/${Number(m[2])}`)) return false;
+  }
+  for (const m of text.matchAll(/\b(1[0-2]|0?[1-9])\/([12]\d|3[01]|0?[1-9])\b/g)) {
+    if (!has('date', `${Number(m[1])}/${Number(m[2])}`)) return false;
+  }
+  const today = hawaiiNow().iso;
+  const tomorrow = new Date(new Date(`${today}T00:00:00Z`).getTime() + 86400000).toISOString().slice(0, 10);
+  if (/\btoday\b/i.test(text) && !has('iso', today)) return false;
+  if (/\btomorrow\b/i.test(text) && !has('iso', tomorrow)) return false;
+  return true;
+}
 
 export async function draftReply({ phone, clientName, clientId = null, hasOpenEstimate, openEstimateDate, openEstimateProblem, openEstimateUrgency, testRows = null, testHistory = null, testVisits = null }) {
   const apiKey = process.env.ANTHROPIC_API_KEY;
@@ -316,7 +365,15 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
     ? estimateJob({ job: customerText.slice(-2500), deadlineMs: 15000 }).catch((e) => ({ ok: false, error: String(e.message || e) }))
     : null;
   const { text: catalog, prices } = await priceCatalog();
-  const slots = hasOpenEstimate ? [] : await openSlots({ prefer: requestedDates(lastIn) }).catch(() => []);
+  // A booked customer is not shopping for a time, so they get no list (Dan,
+  // 2026-11-09: "Thanks" came back as his own time re-offered). One asking to
+  // move the visit is. With no list Lisa named days herself and two were in a
+  // blocked week (Jay Okada, 2026-12-08). The day they are turning down is
+  // not one of the days to look at first.
+  const movingVisit = !!hasOpenEstimate && asksToMove(lastIn);
+  const bookedDay = String(openEstimateDate || '').slice(0, 10);
+  const slots = hasOpenEstimate && !movingVisit ? []
+    : await openSlots({ prefer: movingVisit ? moveDates(lastIn, [bookedDay]) : requestedDates(lastIn) }).catch(() => []);
   const visits = testVisits || (clientId ? await upcomingVisits(clientId).catch(() => []) : []);
   const est = estimating ? await estimating : null;
   const res = await fetch(ANTHROPIC, {
@@ -441,12 +498,7 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
   const fee = serviceFees(prices).std;
   const toldFee = afterHoursFeeTold(rows.filter((r) => r.direction === 'outbound').map((r) => r.body), fee);
   const bookedAlready = !!(hasOpenEstimate && openEstimateDate);
-  const altText = async (t, lead) => {
-    const day = String(t || '').slice(0, 10);
-    const alt = (await openSlots({ prefer: day ? [day] : [] }).catch(() => []))
-      .filter((x) => x.start !== String(t).slice(0, 16)).slice(0, 2);
-    return alt.length ? `${lead} We do have ${alt.map((x) => x.spoken).join(' or ')} open. Which works for you?` : `${lead} What other day works for you?`;
-  };
+  const altText = otherOpenTimes;
   // A time they agreed to that could not be booked (taken, or outside hours).
   // Read by the booked-visit guard below, which would otherwise see the
   // alternative times and replace the whole reply.
@@ -501,6 +553,28 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
     // Filing needs the problem plus an appointment or an address.
     if (!out.appointment && !String(out.address || '').trim()) out.ready_to_file = false;
   }
+  // A booked customer asking to move, who has not named a new time yet: the
+  // reply is the offer of open times. Every day and time in it must be one
+  // Lisa was handed (the open list, or their own visit). One that names any
+  // other day is replaced with the first two open times, word for word from
+  // the calendar. It runs whatever `action` says: Jay Okada's four made-up
+  // days (2026-12-08) went out on a reply the guard below never looked at.
+  // A customer who named a clock time is not here; the move path checks it.
+  const namedTime = /\b\d{1,2}(:\d{2})?\s?(am|pm)\b|\bat \d{1,2}\b/i.test(lastIn);
+  if (movingVisit && openEstimateDate && !namedTime && !out.appointment && !unbookable && !String(out.new_time || '').trim()) {
+    const two = slots.slice(0, 2);
+    if (!namesOnlyListedTimes(out.reply, [...slots.map((x) => x.start), openEstimateDate], slots.fullDates || [])) {
+      console.log('[sms-agent] move offer named a day that is not on the open list, replaced:', out.reply);
+      out.reply = two.length
+        ? `No problem, I can move it. We have ${two.map((x) => x.spoken).join(' or ')} open. Which works for you? If another day is better, tell me the day and time and I'll check it.`
+        : "No problem, I can move it. What day and time works best for you? I'll check it against the calendar.";
+      delete out.hold;
+    }
+    // Nothing moves until they pick one. move_offer tells the guard below
+    // these times are the real offer, not a second time for a booked visit.
+    out.move_offer = slots.map((x) => x.start);
+    out.move_full_days = slots.fullDates || [];
+  }
   // A booked visit is the only time Lisa may state. A reply naming any other
   // clock time is replaced with the real one.
   if (hasOpenEstimate && openEstimateDate && out.action !== 'reschedule') {
@@ -535,7 +609,7 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
       out.needs_human = true;
       out.note = `Already booked ${booked}. They agreed to ${extra} too, but it ${unbookable.why}. Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
       out.ready_to_file = false;
-    } else if (said.some((x) => x !== bookedTime)) {
+    } else if (!out.move_offer && said.some((x) => x !== bookedTime)) {
       console.log('[sms-agent] reply named a time other than the booked visit, replaced', said, booked);
       out.appointment = '';
       // A customer asking to change it must never get "let me know if you need
@@ -573,7 +647,7 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
             : `Got it. You're on the schedule for ${booked}, so let me check with the team about adding this and I'll get right back to you.`;
         out.needs_human = true;
         out.note = `Already booked ${booked}. They are asking about more work, maybe at another time. Nothing was booked. They wrote: "${lastIn.slice(0, 200)}"`;
-      } else if (WANTS_CHANGE.test(lastIn)) {
+      } else if (WANTS_CHANGE.test(lastIn) || DAY_NO_GOOD.test(lastIn)) {
         out.reply = `You're on the schedule for ${booked} right now. Let me check with the tech about changing that, and I'll get right back to you.`;
         out.needs_human = true;
         out.note = `Wants to change their ${booked} visit and Lisa could not move it herself. They wrote: "${lastIn.slice(0, 200)}"`;
@@ -772,7 +846,10 @@ export async function autoReply({ phone, body, clientName, clientId, secret, mes
       out.reschedule = r;
       if (r.status === 'outside_hours') out.reply = `${MOVE_HOURS_LINE} What time in that window works for you?`;
       else if (r.status === 'failed') out.reply = `I'm updating your appointment to ${speakVisit(newTime)} now and will confirm shortly.`;
-      else if (r.status === 'busy') out.reply = 'That time is already taken. What other time works for you?';
+      // A refused move offers real open times, same as a refused booking.
+      // "What other time works for you?" twice in a row had Jay Okada
+      // guessing at a calendar he could not see (2026-12-08).
+      else if (r.status === 'busy') out.reply = await otherOpenTimes(newTime, 'That time is already taken.');
       else if (r.status === 'check_failed') out.reply = "I couldn't check that time just yet. What day and time window works best for you?";
     }
   } else if (out.action === 'cancel') {

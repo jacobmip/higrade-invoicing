@@ -26,7 +26,7 @@ import { telegramNotify } from './convert-estimate.js';
 import { promisedFollowUp } from './promises.js';
 import { notifyAll } from './notify.js';
 import { sentEstimates, sentEstimatesPrompt, bookOnEstimate } from './estimate-booking.js';
-import { cleanStyle, checkPrices, scrubOwner, styleFlags, claimsBooking } from './lisa-guards.js';
+import { cleanStyle, checkPrices, scrubOwner, styleFlags, claimsBooking, asksToMove } from './lisa-guards.js';
 import { estimateJob, estimatePrompt, estimateNote, PRICE_ASK } from './estimate-agent.js';
 import { lisaIdentity, lisaSoul } from './lisa-soul.js';
 import { serviceFees, serviceFeeRule } from './service-fees.js';
@@ -36,7 +36,7 @@ import { checkAppointment } from './availability-check.js';
 import { visitHours, afterHoursFeeLine, afterHoursFeeTold, HOURS_LINE, MOVE_HOURS_LINE } from './visit-hours.js';
 import { otherChannelsBlock } from './client-history.js';
 import {
-  hawaiiNow, speakVisit, upcomingVisits, onMyWayToday, matchClient, bookVisit, requestChange, openSlots, requestedDates, moveVisit, inBusinessHours, clientIdForDoc, saveClientContact,
+  hawaiiNow, speakVisit, upcomingVisits, onMyWayToday, matchClient, bookVisit, requestChange, openSlots, otherOpenTimes, requestedDates, moveDates, moveVisit, inBusinessHours, clientIdForDoc, saveClientContact,
 } from './yelp-booking.js';
 
 const ANTHROPIC = 'https://api.anthropic.com/v1/messages';
@@ -192,9 +192,9 @@ function clientBlock({ match, visits, omw, thread }) {
 function systemPrompt({ firstName, isFirstReply, now, client, form, slots, catalog, estimate = '', fees = serviceFees([]), history = '' }) {
   const times = (slots?.length
     ? slots.map((s) => `- ${s.spoken} [${s.start}]${s.asked ? ' (a day they asked about)' : ''}`).join('\n')
-    : '(The calendar could not be read right now. Ask what day and time window works for them instead of offering times.)')
+    : '(No open times listed. Ask what day and time window works for them instead of offering times. Never offer a day or date of your own: you have not seen the calendar.)')
     + (slots?.fullDays?.length ? `\nFully booked, checked just now: ${slots.fullDays.join(', ')}.` : '')
-    + '\nOnly these days were checked. Never say any other day is unavailable: if they want a different day, ask what time works that day and set appointment, the system checks it.';
+    + '\nOnly these days were checked. Never say any other day is unavailable, and never put forward a day or date that is not on this list as an option: you have not checked it. If they want a different day, ask what time works that day and set appointment, the system checks it.';
   return `${lisaIdentity('yelp')}
 
 Right now it is ${now.weekday}, ${now.pretty} Hawaii time (today is ${now.iso}). Work out every date from that and never guess a year.
@@ -504,8 +504,14 @@ export async function draftYelpReply(p) {
     clientId: match.client && match.level !== 'name' ? match.client.id : null, phone: row.phone,
   }).catch((e) => { console.error('[yelp-agent] estimates lookup failed:', e.message || e); return []; });
 
-  // Real open times to offer, unless this thread already booked a visit.
-  const slots = row.estimate_id ? [] : await openSlots({ prefer: requestedDates(message) }).catch(() => []);
+  // Real open times to offer, unless this thread already booked a visit and
+  // is not asking to move it. With no list Lisa named days herself, two of
+  // them in a blocked week (Jay Okada by text, 2026-12-08; same rule here).
+  // The day they are turning down is not one of the days to look at first.
+  const movingVisit = !!row.estimate_id && asksToMove(message);
+  const bookedDays = visits.map((v) => String(v.start || '').slice(0, 10));
+  const slots = row.estimate_id && !movingVisit ? []
+    : await openSlots({ prefer: movingVisit ? moveDates(message, bookedDays) : requestedDates(message) }).catch(() => []);
 
   // Everything ever said with this customer on texts, calls and email, every
   // number on their record, no time limit (Jake, 2026-11-14). The Yelp thread
@@ -629,14 +635,7 @@ export async function draftYelpReply(p) {
   let slotFree = false;
   // Real open alternatives on that day (or the next days) for a reply that
   // has to turn a time down.
-  const altText = async (t, lead) => {
-    const day = String(t || '').slice(0, 10);
-    const alt = (await openSlots({ prefer: day ? [day] : [] }).catch(() => []))
-      .filter((x) => x.start !== String(t).slice(0, 16)).slice(0, 2);
-    return alt.length
-      ? `${lead} We do have ${alt.map((x) => x.spoken).join(' or ')} open. Which works for you?`
-      : `${lead} What other day works for you?`;
-  };
+  const altText = otherOpenTimes;
   // Hours (./visit-hours.js, Jake 2026-12-07): regular visits start weekdays
   // 8 AM to 3:30 PM; after-hours ones up to 7 PM, once they have heard the
   // fee and said yes. The first time an after-hours time comes up, Lisa states

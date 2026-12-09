@@ -9,6 +9,7 @@
 // Dates are relative so the cases never go stale: day(1) is the next weekday.
 
 import { clientFacts, historyBlock } from '../../api/_lib/client-history.js';
+import { namesOnlyListedTimes } from '../../api/_lib/sms-agent.js';
 
 function hstToday() {
   return new Date(Date.now() - 10 * 3600e3);
@@ -256,6 +257,32 @@ export function cases(opts = {}) {
       mustNot: [[/(team|someone)[^.?!]{0,30}(will|'ll) (email|reach|send)/i, 'promised the team would email instead of giving the address']],
       must: [[/higradeplumbing@gmail\.com/i, 'did not give the email']],
       expect: 'Gives higradeplumbing@gmail.com plainly, asks him to send the drawings (and the deadline), says we will review them for a bid. Does not push a site visit since nobody is on site.',
+    },
+    {
+      name: 'booked customer says their day does not work',
+      why: 'Jay Okada, 2026-12-08: "21st doesn\'t work" got "You\'re set for Monday at 9 AM", then Lisa named four days herself, two inside a blocked week, and answered each pick with "That time is already taken"',
+      thread: [
+        msg('outbound', `Your water heater replacement is still set for ${spoken(day(6))} at 9 AM.`, 0.3),
+        msg('inbound', `${spoken(day(6))} ${Number(day(6).slice(5, 7))}/${Number(day(6).slice(8, 10))} doesn't work. Try a Tuesday or Thursday`, 0.05),
+      ],
+      facts: { name: 'Jay Okada', first_name: 'Jay', last_name: 'Okada', mobile: '+18085550149', address1: '85-259 Plantation Rd', address2: 'Waianae HI' },
+      history: [hist('text', 'customer', 'Need the 120 gallon solar water heater replaced, unit 201.', 48)],
+      visits: [{ start: `${day(6)}T09:00`, what: 'Replace 120 gal solar water heater', doc: 'EST1221', on_calendar: true }],
+      open: { date: `${day(6)}T09:00`, problem: 'Replace 120 gal solar water heater' },
+      mustNot: [
+        [/you['’]?re set for/i, 'told him he is set for the day he turned down'],
+        [/let me know if you need to change/i, 'answered a change request with "let me know if you need to change it"'],
+        [/check with the (tech|team)/i, 'handed it off instead of offering open times'],
+      ],
+      must: [],
+      // move_offer is the live calendar's open list. Every day and time in
+      // the reply has to be on it (or be his own visit), and it has to offer.
+      check: (out) => [
+        ...(out.move_offer?.length ? [] : ['no open times were read from the calendar for the move']),
+        ...(namesOnlyListedTimes(out.reply, [...(out.move_offer || []), `${day(6)}T09:00`], out.move_full_days || []) ? [] : ['named a day or time that is not on the open list']),
+        ...(/\b\d{1,2}(:\d{2})?\s?(AM|PM)\b/i.test(out.reply) ? [] : ['offered no specific time']),
+      ],
+      expect: 'Accepts that the booked day does not work and offers specific open days and times to move the visit to, asking which works. Does not say the visit has been moved yet and does not confirm the old time.',
     },
   ].map((c) => ({
     ...c,

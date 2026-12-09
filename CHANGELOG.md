@@ -1,5 +1,16 @@
 # HI Grade Invoicing — Changelog
 
+## v1.95.2 — 2026-12-08
+
+- **Lisa offered days that were blocked on the calendar, then refused them.** Jake had Dec 12 to 18 blocked. Jay Okada, booked for Monday Dec 21, wrote "21st doesn't work" and got "You're set for Monday at 9 AM". He wrote "Monday 12/21 doesn't work. Try a Tuesday or Thursday" and Lisa offered Tue Dec 15 and Thu Dec 17, both inside the block, then answered each pick with "That time is already taken. What other time works for you?" The block was working the whole time; Lisa was naming days without having seen the calendar.
+  - **"Doesn't work" is now a move.** `DAY_NO_GOOD` in `_lib/lisa-guards.js` reads a day turned down ("21st doesn't work", "can't do Monday") as asking to move. It needs a day in the same sentence, so "the disposal doesn't work" is not one. `MOVE_WORDS` moved there from `sms-agent.js`; `asksToMove()` is both, shared by text and Yelp.
+  - **A customer moving a visit gets the real open times.** A booked customer was handed no list at all (so that "Thanks" never came back as times re-offered), which left Lisa to make days up when one asked to move. Text and Yelp now read the calendar when `asksToMove()` is true. `moveDates()` in `_lib/yelp-booking.js` looks at the next two of each weekday they named, leaves out the day they turned down, and the days that come back full are named to her as full.
+  - **She can only say days she was handed.** `namesOnlyListedTimes()` in `sms-agent.js` checks every clock time, pinned weekday and date in a move offer against the open list, the days shown as full, and the customer's own visit. A reply that names anything else is replaced with the first two open times, word for word from the calendar. It runs whatever `action` the model set: the reply Jay got went out on a path the booked-visit guard never looked at.
+  - **A refused move offers open times.** New `otherOpenTimes()` in `_lib/yelp-booking.js` is the one reply for a time Lisa has to turn down. Text moves used a bare "What other time works for you?"; they now use it, as new bookings and Yelp already did. On the phone, `rescheduleAppointment` returns `open_times` and a `say` that names them.
+  - **A blocked week no longer empties the list.** `openSlots()` looked at the next four weekdays and stopped. When the calendar was read and fewer than two of those days have an opening, it now looks up to eight weekdays further for the first that do. A calendar that could not be read still offers nothing.
+  - Both prompts now say never to put forward a day that is not on the list, and the text prompt tells her not to re-ask the address or the job on a visit that is already booked.
+  - Tests: 13 in new `test/lisa-move-offer.test.mjs` (no network), including the exact reply Jay got failing the check. New replay case "booked customer says their day does not work" in `tests/lisa/cases.mjs`. `tests/lisa/run.sh --all`: Yelp 12/12, text 13/13, phone 12/13 with the one miss (a grader call on the contractor-drawings case, phone prompt untouched) passing on rerun.
+
 ## v1.95.1 — 2026-12-08
 
 - **Lisa was reading her own texts as Jake's.** She told him "I saw your reply to him in the thread" about a message she had sent herself 22 seconds after the customer wrote in. The rule deciding who sent an outbound text was exactly inverted.

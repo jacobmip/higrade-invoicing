@@ -154,3 +154,17 @@ export function guardBody(body, { prices, estimate = null }) {
 export function claimsBooking(text) {
   return /\b(you['’]?re (all )?set|you['’]?re booked|is booked(?! up)|(it['’]?s|you['’]?re) (locked|confirmed)|we['’]?ll see you)\b/i.test(String(text || ''));
 }
+
+// A booked customer asking to move their visit. Shared by Yelp and text so
+// both hand Lisa the real open times when someone asks (v1.95.2).
+export const MOVE_WORDS = /\b(later|earlier|move|change|reschedul\w*|push (it )?back|instead|another (day|time)|different (day|time)|can'?t make|any ?way)\b/i;
+// A day turned down without any of the words above: "21st doesn't work",
+// "Monday 12/21 doesn't work. Try a Tuesday or Thursday" (Jay Okada,
+// 2026-12-08, who got "You're set for Monday at 9 AM" back). It needs a day
+// in the same sentence, so "the disposal doesn't work" is not a move.
+const A_DAY = "(?:mon|tues|wednes|thurs|fri|satur|sun)day|\\d{1,2}(?:st|nd|rd|th)|\\d{1,2}\\/\\d{1,2}|that (?:day|time|date)|today|tomorrow";
+export const DAY_NO_GOOD = new RegExp(
+  `\\b(?:${A_DAY})\\b[^.?!\\n]{0,25}\\b(?:doesn['’]?t|does not|won['’]?t|will not|isn['’]?t going to|not going to|no longer) works?\\b`
+  + `|\\bcan(?:['’]?t|not) do (?:the )?(?:${A_DAY})\\b`, 'i');
+/** A booked customer asking to move their visit, in any of the ways above. */
+export const asksToMove = (text) => MOVE_WORDS.test(text) || DAY_NO_GOOD.test(text);
