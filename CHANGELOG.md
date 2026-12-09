@@ -1,5 +1,17 @@
 # HI Grade Invoicing — Changelog
 
+## v1.96.0 — 2026-12-09
+
+- **A visit booked outside the app did not reach Google Calendar until the app was opened.** Lani booked Gaeta's INV1031 for Dec 10 at 11 AM from Telegram; it was in the app and not on the calendar. Only the app, in a browser, created events for visits; `push_invoice_to_calendar()` only ever handles a job's first appointment.
+  - Migration 134: a trigger on `invoices.visits`. Any save that leaves an upcoming visit with no `eventId`, or marked `pending`, posts `{ op: 'sync_visits', id }` to `/api/gcal`. Every writer is covered: Lani, the Manager, scripts, the app itself when Google was disconnected.
+  - New `api/_lib/visit-sync.js`: the server half of the app's sweep. Links an event that is already there (mentions the document number, same day), else creates one; pushes a `pending` time to its event, with a replacement if Google deleted it; writes the ids back only onto the row it read, merging into a save the app made meanwhile. Past visits are not backfilled.
+  - No duplicates: one sync per job at a time (`claim_visit_sync`), and Lisa's first-visit push and this sync share migration 119's claim (`claim_calendar_push`), so only one of them creates that event.
+  - The trigger never deletes an event: an app form opened before a visit was added elsewhere saves the old list back without it, and deleting then would erase the booking's last trace. A visit that only lost its `eventId` that way keeps its event; the sync re-links it. An explicit cancel deletes its own event (the app's schedule modal, and now the Manager's and Lani's `cancel_visit`, which posts `delete` to `/api/gcal` unless another live document still points at the event).
+- **A move made outside the app was undone by the app.** The Manager's and Lani's `move_visit` (AI-OS `agent-writes.js`) changed the time in the app only, and the app's sweep, which takes Google's time as right, read the old time back. A moved visit is now marked `pending`, so the new time goes to Google.
+- **Event times no longer depend on the device's time zone.** `buildCalendarEvent` used `new Date(start)`, read in whatever zone the phone was in: right in Honolulu, three hours off from Reno. It now writes Hawaii time with its fixed -10:00 offset (`hawaiiIso`). The event builders moved out of `App.jsx` into `api/_lib/calendar-event.js`, shared by the app and the server, so an event looks the same whoever made it.
+- **Reconnecting Google and crew invites were failing since 2026-10-28.** `api/gcal.js` declared `user` inside the auth block, so `connect_url` and `attendee` threw "user is not defined".
+- Test: `test/visit-sync.test.mjs`.
+
 ## v1.95.3 — 2026-12-09
 
 - **Lisa went silent on Jay Okada mid-booking.** His "Tuesday 12/22 11:00 is ok I'll have a check for $7015.70" (2026-12-08 3:51 PM) got no reply and nothing was moved. The loop cap stops at 12 texts per conversation and counted every outbound text in it: Jake's three, a check-in, and only 8 of Lisa's.

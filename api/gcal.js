@@ -38,6 +38,7 @@ import {
   isConfigured, clearTokenCache, clientId, clientSecret, redirectUri,
   signState, verifyState, supaUrl,
 } from './_lib/gcal.js';
+import { syncVisits } from './_lib/visit-sync.js';
 
 export const config = { runtime: 'nodejs', maxDuration: 15 };
 
@@ -241,13 +242,17 @@ export default async function handler(req, res) {
   const body = await readBody(req);
   const op = body?.op;
 
-  // The database calls this when a document is soft-deleted (migration 099),
-  // with the webhook secret instead of a user session. It may do exactly one
-  // thing: delete an event. Every other op still needs a signed-in user.
+  // The database calls this with the webhook secret instead of a user session,
+  // for exactly two things: deleting an event when a document is soft-deleted
+  // (migration 099) and syncing a job's visits when any writer saves them
+  // (migration 134). Every other op still needs a signed-in user.
   const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-  const serverCall = op === 'delete' && bearer && await isWebhookSecret(bearer);
+  const serverCall = (op === 'delete' || op === 'sync_visits') && bearer && await isWebhookSecret(bearer);
+  // `let` outside the block: this was `const user` inside it from 2026-10-28,
+  // which left connect_url and attendee throwing "user is not defined".
+  let user = null;
   if (!serverCall) {
-    const user = await requireUser(req);
+    user = await requireUser(req);
     if (!user) return json(res, 401, { error: 'unauthorized' });
   }
 
@@ -394,6 +399,27 @@ export default async function handler(req, res) {
         method: 'PATCH', body: JSON.stringify({ attendees: list }),
       }, '?sendUpdates=all');
       return json(res, 200, updated);
+    }
+
+    // Puts a job's visits on Google the moment they are saved, whoever saved
+    // them. See api/_lib/visit-sync.js.
+    if (op === 'sync_visits') {
+      if (!body.id) return json(res, 400, { error: 'id is required' });
+      const result = await syncVisits(String(body.id), {
+        google: {
+          list: async (timeMin, timeMax) => {
+            const p = new URLSearchParams({ timeMin, timeMax, singleEvents: 'true', maxResults: '250' });
+            const lists = await Promise.allSettled(readCalendars(cred).map((c) => calendarFetch(`${cal(c)}?${p}`)));
+            return lists.flatMap((r) => (r.status === 'fulfilled' ? r.value?.items || [] : []));
+          },
+          create: (event) => calendarFetch(cal(calendarId), { method: 'POST', body: JSON.stringify(event) }),
+          patch: (id, patch) => onEventCalendar(cred, id, { method: 'PATCH', body: JSON.stringify(patch) }),
+          remove: (id) => onEventCalendar(cred, id, { method: 'DELETE' }),
+        },
+        log: (m) => console.warn(`[sync_visits] ${body.id} ${m}`),
+      });
+      console.log(`[sync_visits] ${body.id} ${JSON.stringify(result).slice(0, 300)}`);
+      return json(res, 200, result);
     }
 
     if (op === 'delete') {
