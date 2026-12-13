@@ -26,7 +26,7 @@ import { rpc, getSetting, sendTwilioSms } from './sms.js';
 import { checkAppointment, speakSlot } from './availability-check.js';
 import { visitHours, afterHoursFeeLine, afterHoursFeeTold, HOURS_LINE, MOVE_HOURS_LINE, FIRST_START_MIN, LAST_REGULAR_START_MIN, LAST_AFTER_HOURS_START_MIN } from './visit-hours.js';
 import { openSlots, otherOpenTimes, requestedDates, moveDates, upcomingVisits, requestChange, speakVisit } from './yelp-booking.js';
-import { guardBody, claimsBooking, MOVE_WORDS, DAY_NO_GOOD, asksToMove, continuesMove, partOfDay, lisaRepliesSincePerson } from './lisa-guards.js';
+import { guardBody, dropName, namedRecently, claimsBooking, MOVE_WORDS, DAY_NO_GOOD, asksToMove, continuesMove, partOfDay, lisaRepliesSincePerson } from './lisa-guards.js';
 import { sendTelegram } from './telegram.js';
 import { lisaMoveVisit } from './visit-move.js';
 import { estimateJob, estimatePrompt, estimateNote, PRICE_ASK } from './estimate-agent.js';
@@ -448,6 +448,15 @@ export async function draftReply({ phone, clientName, clientId = null, hasOpenEs
     out.reply = g.text;
     out.flags = g.flags;
     if (g.hold) out.hold = g.hold;
+    // Their name now and then, not in every text (Jake, 2026-12-13): it goes
+    // when one of our last few texts, in the last 12 hours, already used it.
+    const who = firstNameOf(out.name || clientName);
+    const ours = rows.filter((r) => r.direction === 'outbound' && Date.now() - new Date(r.created_at).getTime() < 12 * 3600e3).map((r) => r.body);
+    if (namedRecently(ours, who)) {
+      const u = dropName(out.reply, who);
+      out.reply = u.text;
+      out.flags = [...out.flags, ...u.flags];
+    }
   }
   out.action = String(out.action || 'none').trim();
   if (est) out.estimate = est;

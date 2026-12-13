@@ -1,5 +1,13 @@
 # HI Grade Invoicing — Changelog
 
+## v1.96.1 — 2026-12-13
+
+- **Lisa said the customer's name in every message.** Ann, on Yelp, 2026-12-13: "Glad you found us again, Ann." then "Mahalo, Ann." then "You're welcome, Ann." in a quick back and forth. Jake: it sounds robotic and fake; now and then is fine, every message is not.
+  - `lisa-soul.js` (every channel, the phone included): the name belongs in the first greeting and only now and then after that; if one of her last few messages used it, this one leaves it out.
+  - `lisa-guards.js`: `namedRecently(ours, name)` (one of our last `NAME_GAP` = 4 messages used the name) and `dropName(body, name)`, which removes a name used to address the customer ("You're welcome, Ann." -> "You're welcome.") and leaves a name on file alone ("under Ann Hirata"). Yelp `polish()` runs it on the first reply, where the Aloha opener already has the name, and on any reply after a recent use; text `draftReply()` runs it when one of our texts in the last 12 hours used the name. The phone has the rule only: there is no code between her and the caller.
+  - `tests/lisa/yelp-format.mjs`: eight checks from Ann's thread, including that the name survives after a gap.
+  - Replay at push: text 13/15, the same two after-hours cases that fail without this change (the cases ask for a Wednesday evening and the off-island block through Dec 18 has that day closed); phone 12/13 or 13/13 by run, a different grader miss each time, none about names. Jake approved pushing with those red.
+
 ## v1.96.0 — 2026-12-09
 
 - **A visit booked outside the app did not reach Google Calendar until the app was opened.** Lani booked Gaeta's INV1031 for Dec 10 at 11 AM from Telegram; it was in the app and not on the calendar. Only the app, in a browser, created events for visits; `push_invoice_to_calendar()` only ever handles a job's first appointment.

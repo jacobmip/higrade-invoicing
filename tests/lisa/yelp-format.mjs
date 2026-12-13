@@ -3,7 +3,9 @@
 // No model call, no network: runs polish() on fixed drafts.
 import { polish, claimsBooking } from '../../api/_lib/yelp-agent.js';
 import { WANTS_CHANGE } from '../../api/_lib/sms-agent.js';
+import { dropName, namedRecently } from '../../api/_lib/lisa-guards.js';
 
+const ANN_OURS = ['Aloha Ann,\n\nMahalo for the photo.', 'Glad you found us again, Ann. You are all set for Monday.'];
 const body = 'We can move you to Monday Nov 16 at 10 AM, and we will see you then.';
 const cases = [
   ['first reply is greeted and signed', polish(body, { firstName: 'Alexander', isFirstReply: true, prices: [] }).text,
@@ -24,6 +26,24 @@ const cases = [
   // "If you need to change it, just let me know" each time.
   ['text: asks to move later', 'Is there any way we can meet at 4 or a little later than 3 today?', (t) => WANTS_CHANGE.test(t)],
   ['text: make it later', "I'd like to make it later", (t) => WANTS_CHANGE.test(t)],
+  // Ann, 2026-12-13: "You're welcome, Ann." / "Mahalo, Ann." on every reply
+  // in a quick back and forth. Jake: it sounds robotic and AI.
+  ['follow-up drops the name: welcome', polish("You're welcome, Ann. A range hood is outside our usual plumbing work, so that one is for a handyman.", { firstName: 'Ann', isFirstReply: false, prices: [], ours: ANN_OURS }).text,
+    (t) => t === "You're welcome. A range hood is outside our usual plumbing work, so that one is for a handyman."],
+  ['follow-up drops the name: mahalo', polish("Mahalo, Ann. I'll pass Fernando's name and number to the team for the Monday visit.", { firstName: 'Ann', isFirstReply: false, prices: [], ours: ANN_OURS }).text,
+    (t) => t === "Mahalo. I'll pass Fernando's name and number to the team for the Monday visit."],
+  ['follow-up drops a leading name', polish('Ann, we can do Monday Dec 21 at 8 AM if that works for the tenant.', { firstName: 'Ann', isFirstReply: false, prices: [], ours: ANN_OURS }).text,
+    (t) => t === 'We can do Monday Dec 21 at 8 AM if that works for the tenant.'],
+  // Now and then is fine: none of our last four messages used the name.
+  ['follow-up keeps the name after a gap', polish("You're welcome, Ann. We'll see you Monday at 8 AM for the leak.", { firstName: 'Ann', isFirstReply: false, prices: [], ours: [...ANN_OURS, 'Monday at 8 AM works.', 'Yes, the tenant can let us in.', 'No prep needed on your end.', 'We take card, check or cash.'] }).text,
+    (t) => t === "You're welcome, Ann. We'll see you Monday at 8 AM for the leak."],
+  ['named recently: only our last four count', namedRecently(['Aloha Ann,', 'a', 'b', 'c', 'd'], 'Ann'), (t) => t === false],
+  ['first reply names them once, in the opener', polish('Glad you found us again, Ann. We can come Monday Dec 21 at 8 AM.', { firstName: 'Ann', isFirstReply: true, prices: [] }).text,
+    (t) => (t.match(/\bAnn\b/g) || []).length === 1 && /^Aloha Ann,/.test(t)],
+  ['a name on file is not an address', dropName('The estimate is under Ann Hirata, and Annie, the tenant, has the gate code.', 'Ann').text,
+    (t) => t === 'The estimate is under Ann Hirata, and Annie, the tenant, has the gate code.'],
+  ['couple: both names dropped', dropName('Sounds good, Neil. See you then, Mariane.', 'Neil & Mariane').text,
+    (t) => t === 'Sounds good. See you then.'],
   ['text: thanks is not a change', 'Thank you so much!', (t) => !WANTS_CHANGE.test(t)],
 ];
 let failed = 0;

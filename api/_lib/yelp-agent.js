@@ -26,7 +26,7 @@ import { telegramNotify } from './convert-estimate.js';
 import { promisedFollowUp } from './promises.js';
 import { notifyAll } from './notify.js';
 import { sentEstimates, sentEstimatesPrompt, bookOnEstimate } from './estimate-booking.js';
-import { cleanStyle, checkPrices, scrubOwner, styleFlags, claimsBooking, asksToMove, continuesMove, partOfDay } from './lisa-guards.js';
+import { cleanStyle, checkPrices, scrubOwner, styleFlags, dropName, namedRecently, claimsBooking, asksToMove, continuesMove, partOfDay } from './lisa-guards.js';
 import { estimateJob, estimatePrompt, estimateNote, PRICE_ASK } from './estimate-agent.js';
 import { lisaIdentity, lisaSoul } from './lisa-soul.js';
 import { serviceFees, serviceFeeRule } from './service-fees.js';
@@ -264,7 +264,7 @@ function parseJson(text) {
 // claimsBooking lives in lisa-guards.js now (text uses it too); re-exported for tests.
 export { claimsBooking };
 
-export function polish(raw, { firstName, isFirstReply, prices, estimate = null }) {
+export function polish(raw, { firstName, isFirstReply, prices, estimate = null, ours = [] }) {
   // The checks every channel shares (lisa-guards.js) run on the body; this
   // function adds only what is Yelp's: the Aloha opener and the sign-off.
   const cleaned = cleanStyle(raw);
@@ -283,6 +283,13 @@ export function polish(raw, { firstName, isFirstReply, prices, estimate = null }
   const hadAloha = /^Aloha\b/i.test(body);
   body = body.replace(GREETING, '').replace(/^[a-z]/, (c) => c.toUpperCase()).trim();
   if (isFirstReply && !hadAloha) flags.push('model omitted the Aloha opener, added it');
+  // Their name now and then, not in every message (Jake, 2026-12-13): it goes
+  // when the Aloha opener we add has it, or one of our last few messages did.
+  if (isFirstReply || namedRecently(ours, firstName)) {
+    const unnamed = dropName(body, firstName);
+    body = unnamed.text.trim();
+    flags.push(...unnamed.flags);
+  }
 
   // Only the first reply is signed. After that it is a running chat, and
   // "Mahalo, Lisa" under every line read as a bot (Jake, 2026-11-15, Alexander).
@@ -739,6 +746,7 @@ export async function draftYelpReply(p) {
 
   const polished = polish(text, {
     firstName: row.first_name, isFirstReply, prices, estimate: est,
+    ours: (Array.isArray(row.messages) ? row.messages : []).filter((m) => m.role === 'business').map((m) => m.text),
   });
   out.flags = polished.flags;
   if (polished.hold) { out.reply = polished.text; return hold(polished.hold); }

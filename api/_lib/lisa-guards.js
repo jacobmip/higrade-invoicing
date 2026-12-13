@@ -124,6 +124,47 @@ export function scrubOwner(body) {
   return { text: t, flags, hold: null };
 }
 
+/** How many of our last messages are checked for the customer's name. */
+export const NAME_GAP = 4;
+const nameList = (name) => String(name || '').split(/\s*(?:&|\band\b|\/)\s*/i)
+  .map((n) => n.trim().split(/\s+/)[0]).filter((n) => /^[A-Za-z][A-Za-z'’-]+$/.test(n));
+
+/**
+ * True when one of our last NAME_GAP messages already used the customer's
+ * name. `ours` is our messages' text, oldest first.
+ */
+export function namedRecently(ours, name) {
+  const names = nameList(name);
+  if (!names.length) return false;
+  return (ours || []).slice(-NAME_GAP).some((t) => names.some((n) => new RegExp(`\\b${n}\\b`, 'i').test(String(t || ''))));
+}
+
+/**
+ * The customer's name now and then is fine; in message after message it reads
+ * as fake (Jake, 2026-12-13: Ann on Yelp got "You're welcome, Ann." /
+ * "Mahalo, Ann." on every reply). The channel calls this when a recent message
+ * of ours already used the name (namedRecently), or the greeting it adds does.
+ * Only a name used to address them goes: "under Ann Hirata" is left alone.
+ */
+export function dropName(body, name) {
+  const flags = [];
+  let t = String(body || '');
+  for (const n of nameList(name)) {
+    const N = n.replace(/[-]/g, '\\$&');
+    const before = t;
+    t = t
+      // "You're welcome, Ann." / "Mahalo, Ann, we..."
+      .replace(new RegExp(`,\\s*${N}(?=[.!?]|\\s*$)`, 'gim'), '')
+      .replace(new RegExp(`,\\s*${N},`, 'gi'), ',')
+      // "Thanks Ann." / "Mahalo Ann,"
+      .replace(new RegExp(`\\b(Thanks|Thank you|Mahalo|Sorry|Perfect|Great|Okay|OK|Hi|Hello|Hey)\\s+${N}(?=[,.!?]|\\s*$)`, 'gim'), '$1')
+      // "Ann, we can do Monday."
+      .replace(new RegExp(`(^|[.!?]\\s+)${N},\\s+([a-z])`, 'gim'), (m, a, c) => a + c.toUpperCase());
+    if (t !== before) flags.push('used their name again too soon, dropped it');
+  }
+  return { text: t, flags: [...new Set(flags)], hold: null };
+}
+
 /** Soft flags for the log, never holds. */
 export function styleFlags(body) {
   const flags = [];
