@@ -1,5 +1,14 @@
 # HI Grade Invoicing — Changelog
 
+## v1.96.2 — 2026-12-18
+
+- **Lisa in the app did not see the days Jake blocked off.** 2026-12-17, Jake off island through Fri 12/18: she told him "the calendar is wide open tomorrow, Fri 12/18", wrote a customer a message offering it, then said there were "no blocked days" and that customers could be offered those days too. Neither was true. Text, Yelp and phone Lisa all ask `/api/availability`, which reads the app's visits plus his Google calendars, and that had 12/18 closed all along ("Off island - no bookings"). The chat's `get_schedule` read only the visits on estimates and invoices, and said so in its own description. Jake: "Her brain should be the same across all systems."
+  - `src/aiAgent.js`: `get_schedule` now also returns `calendar`, one row per day from today on, read from `/api/availability` with Jake's session (`dayCalendar()`): what is busy, including Google events on no job (a blocked day, a trip, a personal event as "Busy"), and the open windows. A day that cannot be read is an `error` row, never "open". 31 days a call.
+  - `schedule_job` checks the same calendar first and books nothing when the time runs into something already there; the error names what is in the way and what is open that day. Jake can still book over it: `book_over_busy`, only after she told him. If the calendar cannot be read the booking goes through with a note, so a Google outage never locks him out of his own schedule.
+  - `api/_lib/agent-tools.js`: the Scheduling rules say it is one calendar, to read it before naming, offering or booking any time (to Jake or in a customer draft), that a day with no open time is closed however few visits it has, and that she cannot create a block herself.
+  - Nothing customer-facing changed: `/api/availability`, `lisa-soul.js` and the text, Yelp and phone agents are untouched, so the replay suite was not run.
+  - Test: `test/agent-calendar.test.mjs` (nine checks, the loop driven with the live 12/18 and 12/21 answers). `test/schedule-request.test.mjs` fails with and without this change (it needs the webhook secret in the environment).
+
 ## v1.96.1 — 2026-12-13
 
 - **Lisa said the customer's name in every message.** Ann, on Yelp, 2026-12-13: "Glad you found us again, Ann." then "Mahalo, Ann." then "You're welcome, Ann." in a quick back and forth. Jake: it sounds robotic and fake; now and then is fine, every message is not.

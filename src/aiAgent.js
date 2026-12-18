@@ -234,7 +234,67 @@ function searchPriceBook(input, ctx) {
   };
 }
 
-function getSchedule(input, ctx) {
+// ─── The one calendar check ──────────────────────────────────────────────────
+// /api/availability is what Lisa asks on the phone, by text and on Yelp before
+// she offers or books a time: the app's visits merged with every Google
+// calendar that blocks Jake (business, personal, Work). A timed Busy event with
+// no document behind it ("Off island - no bookings") closes the day there.
+// Until v1.96.2 this chat read only the app's visits, so it called a blocked
+// day wide open and offered it (2026-12-17, Fri 12/18 while Jake was away).
+// Reads go through Jake's own session; the route admits a signed-in admin.
+const CAL_MAX_DAYS = 31;
+const CAL_BATCH = 6;
+const CAL_TIMEOUT_MS = 12000;
+const minOf = (t) => Number(String(t).slice(11, 13)) * 60 + Number(String(t).slice(14, 16));
+const clockOf = (m) => {
+  const h = Math.floor(m / 60) % 24, mm = m % 60;
+  return `${h % 12 || 12}${mm ? `:${String(mm).padStart(2, '0')}` : ''} ${h < 12 ? 'AM' : 'PM'}`;
+};
+const dayName = (ymd) => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(`${ymd}T00:00:00Z`).getUTCDay()];
+
+async function sessionToken() {
+  const { data: { session } = {} } = await supabase.auth.getSession();
+  return session?.access_token || null;
+}
+
+// One Hawaii day as the calendar check sees it. Never throws: a day that
+// cannot be read comes back with `error`, and the caller must not call it open.
+export async function dayCalendar(date, token) {
+  const row = { date, day: dayName(date) };
+  if (!token) return { ...row, error: 'not signed in, the calendar was not read' };
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), CAL_TIMEOUT_MS);
+  try {
+    const res = await fetch(api(`/api/availability?date=${date}`), {
+      headers: { Authorization: `Bearer ${token}` }, signal: ctl.signal,
+    });
+    const j = await res.json().catch(() => null);
+    // The route admits the webhook secret or a signed-in admin. A tech's chat
+    // gets a 401 here: say why instead of sounding like an outage.
+    if (res.status === 401) return { ...row, error: 'the calendar check is open to the owner\'s sign-in only, so it was not read' };
+    if (!res.ok || !j?.ok) return { ...row, error: `the calendar could not be read (${res.status})` };
+    // Kept short: a month of rows has to fit in one tool result (MAX_RESULT_CHARS).
+    const short = (t) => (t.length > 80 ? `${t.slice(0, 79)}…` : t);
+    const blocks = (j.busy || []).map(b => ({ s: minOf(b.start), e: minOf(b.end), what: short(String(b.summary || 'Busy')) }));
+    const evening = (j.after_hours_free_slots || []).map(x => x.label);
+    return {
+      ...row,
+      ...(blocks.length ? { busy: blocks.map(b => ({ time: b.s === 0 && b.e >= 1440 ? 'all day' : `${clockOf(b.s)} to ${clockOf(b.e)}`, what: b.what })) } : {}),
+      // Always present on a day that was read: an empty list means closed.
+      open: (j.suggested_free_slots || []).map(x => x.label),
+      ...(evening.length ? { after_hours_open: evening } : {}),
+      _blocks: blocks,
+    };
+  } catch (e) {
+    return { ...row, error: `the calendar could not be read (${e?.name === 'AbortError' ? 'timed out' : e?.message || 'failed'})` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const publicDay = ({ _blocks, ...d }) => d;
+
+async function getSchedule(input, ctx) {
   const from = input.date_from || hawaiiToday();
   const to = input.date_to || addDays(from, 7);
   const out = [];
@@ -257,7 +317,30 @@ function getSchedule(input, ctx) {
     }
   }
   out.sort((a, b) => String(a.start).localeCompare(String(b.start)));
-  return { from, to, visits: out };
+
+  // The calendar check only answers for today onward.
+  const today = hawaiiToday();
+  const first = from < today ? today : from;
+  const dates = [];
+  for (let d = first; d <= to && dates.length < CAL_MAX_DAYS; d = addDays(d, 1)) dates.push(d);
+  const calendar = [];
+  if (dates.length) {
+    const token = await sessionToken();
+    for (let i = 0; i < dates.length; i += CAL_BATCH) {
+      calendar.push(...await Promise.all(dates.slice(i, i + CAL_BATCH).map(d => dayCalendar(d, token))));
+    }
+  }
+  const last = dates[dates.length - 1];
+  const unread = calendar.filter(d => d.error).map(d => d.date);
+  return {
+    from, to, visits: out,
+    calendar: calendar.map(publicDay),
+    calendar_note: !dates.length
+      ? 'These dates are in the past, so there is no calendar check for them.'
+      : 'calendar is the same check you make before booking a customer on the phone, by text or on Yelp. busy is everything that blocks the day, including Google Calendar events on no job (days Jake blocked off, trips, personal events shown only as "Busy"). open is the free time for a regular visit. A day with an empty open list is closed: do not offer it.'
+        + (last && last < to ? ` Checked through ${last} only; ask again from ${addDays(last, 1)} for later days.` : '')
+        + (unread.length ? ` NOT READ: ${unread.join(', ')}. Do not call those days open or blocked; tell Jake they could not be checked.` : ''),
+  };
 }
 
 function businessSummary(input, ctx) {
@@ -629,7 +712,35 @@ async function scheduleJob(input, ctx) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return { error: 'date must be YYYY-MM-DD.' };
   const time = /^\d{1,2}:\d{2}$/.test(input.time || '') ? input.time.padStart(5, '0') : '09:00';
   const hours = Number(input.duration_hours) > 0 ? Number(input.duration_hours) : 2;
-  if (!input.document_id) return ctx.scheduleJob({ ...input, date, time, duration_hours: hours });
+
+  // The check Lisa makes before she books a customer (v1.96.2). It is Jake's
+  // calendar and he may book over anything, but only knowingly: the first try
+  // says what is in the way, book_over_busy books it anyway. If the calendar
+  // cannot be read the booking still goes through, with a note, because the
+  // owner must not be locked out of his own schedule by a Google outage.
+  let calendarCheck = null;
+  if (!input.book_over_busy && date >= hawaiiToday()) {
+    const day = await dayCalendar(date, await sessionToken());
+    if (day.error) {
+      calendarCheck = `Booked without a conflict check: ${day.error}. Say so in your reply.`;
+    } else {
+      const s = minOf(`${date}T${time}`), e = s + Math.round(hours * 60);
+      const hit = day._blocks.filter(b => s < b.e && b.s < e);
+      if (hit.length) {
+        const pub = publicDay(day);
+        return {
+          error: `Not booked. ${day.day} ${date} at ${clockOf(s)} runs into what is already on the calendar: `
+            + hit.map(b => `${b.what} (${b.s === 0 && b.e >= 1440 ? 'all day' : `${clockOf(b.s)} to ${clockOf(b.e)}`})`).join('; ')
+            + `. Open that day: ${pub.open.length ? pub.open.join('; ') : 'nothing'}. Tell Jake what is in the way. `
+            + 'Only if he then says to book it anyway, call schedule_job again with book_over_busy true.',
+          busy: pub.busy, open: pub.open, after_hours_open: pub.after_hours_open,
+        };
+      }
+    }
+  }
+  const checked = (r) => (calendarCheck && r && !r.error ? { ...r, calendar_check: calendarCheck } : r);
+
+  if (!input.document_id) return checked(await ctx.scheduleJob({ ...input, date, time, duration_hours: hours }));
 
   const { inv, error } = requireDoc(ctx, input.document_id);
   if (error) return { error };
@@ -639,7 +750,7 @@ async function scheduleJob(input, ctx) {
   });
   if (!r?.visit) return { error: 'The appointment was not saved.' };
   const onCalendar = !!r.visit.eventId;
-  return {
+  return checked({
     ok: true, document_id: inv.id, client: inv.client, start: r.visit.start, duration_hours: hours,
     location: streetOf(inv.jobAddress) || 'none: the document has no job site, set one with update_document',
     all_visits_on_job: r.invoice.visits.map(v => v.start).sort(),
@@ -647,7 +758,7 @@ async function scheduleJob(input, ctx) {
       : r.calendarConnected ? `saved on the job, but Google refused it (${r.calendarError}); it will retry on the next sync`
       : 'saved on the job; Google Calendar is not connected in the app, so it syncs once Jake connects it',
     card: { type: 'schedule_confirm', clientName: inv.client, date, time, durationHours: hours, jobDescription: input.job_description || inv.id, eventId: r.visit.eventId },
-  };
+  });
 }
 
 async function deleteDocument(input, ctx) {

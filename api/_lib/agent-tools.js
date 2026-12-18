@@ -89,6 +89,11 @@ Tools for pricing:
 
 ## Scheduling
 - Times are Hawaii local, 24-hour HH:MM. Default 09:00 and 2 hours when Jake does not say.
+- There is one calendar, and you read it the same way everywhere. get_schedule's calendar rows are the check you make on the phone, by text and on Yelp: the app's visits plus Jake's Google calendars, so a day he blocked off, a trip or a personal event shows as busy here exactly as it does when you answer a customer.
+- Before you name, offer or book any day or time, to Jake or in a message for a customer, call get_schedule for those days in this conversation and read calendar. Offer only time inside an open window. A day whose open list is empty is closed. Never call a day open because it has no visits. For customers your own rules still apply on top: weekdays only, and an evening time only as an after-hours visit.
+- When Jake asks which days are blocked off, when he is away or when he is free, answer from calendar: the busy entries are the blocks, and a block applies to you on every channel. Never tell him customers could be offered a day that shows no open time.
+- You cannot block or unblock a day from here. A block is a timed Busy event on the business calendar; if Jake wants one added or removed, tell him to ask Lani or add it in Google Calendar, and say that until it is there you will keep those days out of what you write.
+- schedule_job refuses a time that runs into something on the calendar. Tell Jake what is in the way and what is open. Pass book_over_busy only after he says to book it anyway.
 - Book onto the job whenever there is one: pass document_id to schedule_job. That puts the visit on the estimate or invoice, where the app's schedule shows it and it can be moved later, and the calendar location comes from the document's job site. Check search_documents for the client's open estimate or invoice first.
 - If there is no document yet, either create the estimate first and book onto it, or book a bare calendar event (no document_id, with address). A bare event does not appear on any job in the app; say so when you use it.
 - A job can have several visits (rough-in, then finish). Each schedule_job call adds one.
@@ -179,8 +184,10 @@ export const AGENT_TOOLS = [
   {
     name: 'get_schedule',
     description:
-      'Scheduled visits on estimates and invoices between two dates (Hawaii local). Covers jobs booked in the app and by the AI receptionist. ' +
-      'Calendar events with no document behind them are not included.',
+      'Your schedule between two dates (Hawaii local), in two parts. visits: every visit on an estimate or invoice, booked in the app or by you on the phone, by text or on Yelp. ' +
+      'calendar: one row per day from today on (31 days at most per call), from the same calendar check you make before you book a customer. busy is everything that blocks the day, ' +
+      'including Google Calendar events on no job: a day Jake blocked off, a trip, a personal event (shown only as "Busy"). open is the free time for a regular visit, after_hours_open the evening windows. ' +
+      'A day with an empty open list is closed. A day with an error could not be read: never call it open.',
     input_schema: {
       type: 'object',
       properties: {
@@ -470,7 +477,8 @@ export const AGENT_TOOLS = [
     name: 'schedule_job',
     description:
       'Book an appointment. With document_id it is added as a visit on that estimate or invoice (shows in the app schedule, uses the document\'s job site, synced to Google Calendar). ' +
-      'Without document_id it is a bare Google Calendar event for the client, not attached to any job, and needs Google Calendar connected.',
+      'Without document_id it is a bare Google Calendar event for the client, not attached to any job, and needs Google Calendar connected. ' +
+      'It checks the calendar first and books nothing when the time runs into something already there (a job, a blocked day, a personal event): the error says what is in the way and what is open that day.',
     input_schema: {
       type: 'object',
       properties: {
@@ -482,6 +490,7 @@ export const AGENT_TOOLS = [
         duration_hours: { type: 'number', description: 'Default 2.' },
         job_description: { type: 'string', description: 'Short, e.g. "Snake bathtub drain".' },
         address: { type: 'string', description: 'Only without document_id: job-site street address for the event location.' },
+        book_over_busy: { type: 'boolean', description: 'Book even though the time runs into something on the calendar. Only after you told Jake what is in the way and he said to book it anyway.' },
       },
       required: ['date', 'job_description'],
     },
