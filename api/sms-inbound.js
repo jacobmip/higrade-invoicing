@@ -38,7 +38,7 @@
 import { hawaiiLocalToDate } from './_lib/call-followup.js';
 import {
   rpc, readBody, fullUrl, webhookSecret, secretMatches, validateTwilioSignature, twilioAuthToken,
-  rehostTwilioMedia, getSetting, sendTwilioSms, supabaseUrl,
+  rehostTwilioMedia, getSetting, sendTwilioSms, supabaseUrl, stopDrip,
 } from './_lib/sms.js';
 import { randomBytes } from 'node:crypto';
 import { telegramNotify } from './_lib/convert-estimate.js';
@@ -48,6 +48,7 @@ import { handleInfoReply } from './_lib/sms-reply-capture.js';
 import { handleChangeOrderReply, sendChangeOrder, previewChangeOrder } from './_lib/change-order.js';
 import { proposeInBackground } from './_lib/lead-estimate.js';
 import { draftYelpReply, logYelpBusinessMessage, setYelpPhone, generateYelpBump, sendYelpMessage } from './_lib/yelp-agent.js';
+import { yelpFollowUpStopped } from './_lib/yelp-followup-stop.js';
 import { placeCheckinCall } from './_lib/ivr-checkin.js';
 import { sendPaidReceipt } from './_lib/receipt.js';
 import { lisaMoveVisit } from './_lib/visit-move.js';
@@ -233,6 +234,10 @@ async function appSend(req, res) {
     }
     if (params.op === 'yelp_bump') {
       if (!viaSecret) return jsonOut(res, 403, { error: 'secret required' });
+      // A customer who said no gets no nudge and no call (v1.96.3). Asked
+      // before anything is drafted; { skip } carries no reply to post.
+      const stopped = await yelpFollowUpStopped(params.lead_id);
+      if (stopped) return jsonOut(res, 200, { ok: true, ...stopped });
       const result = await generateYelpBump(params.lead_id);
       if (!result) return jsonOut(res, 404, { error: 'thread not found or no reply yet' });
       return jsonOut(res, 200, { ok: true, ...result, ...(typeof result.reply === 'string' ? { content: result.reply } : {}) });
@@ -348,22 +353,6 @@ async function phoneMoveVisit(params) {
   }
   if (r.status === 'check_failed') return { ok: false, reason: 'check_failed', say: 'You could not check the calendar. Ask what day and time window works and say the team will text to confirm.' };
   return { ok: false, reason: 'failed', say: `Say you are updating it to ${speakVisit(newTime)} and the team will text to confirm.` };
-}
-
-// Stamp every unsent, unstopped drip row for this number as stopped. Matches on
-// the last ten digits since the queue stores whatever format Vapi dialled.
-async function stopDrip(phone) {
-  const last10 = String(phone || '').replace(/\D/g, '').slice(-10);
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (last10.length < 10 || !key) return;
-  const r = await fetch(
-    `${supabaseUrl()}/rest/v1/sms_drip_queue?phone=like.*${last10}&sent_at=is.null&stopped_at=is.null`,
-    {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', apikey: key, Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ stopped_at: new Date().toISOString(), stop_reason: 'customer_replied' }),
-    });
-  if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
 }
 
 export default async function handler(req, res) {

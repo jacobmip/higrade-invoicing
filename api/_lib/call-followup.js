@@ -8,6 +8,8 @@
 // recognised from the transcript itself, and every text names what we called
 // about instead of a generic line.
 
+import { callSaidNo } from './said-no.js';
+
 // Words only a voicemail greeting or a carrier recording says.
 const VOICEMAIL_RE = new RegExp([
   'leave (?:a|your|me a) (?:brief |short )?(?:message|name|number)',
@@ -53,6 +55,35 @@ export function callOutcome(message) {
   if (words === 0) return 'no_answer';
   if (/error|silence-timed-out|websocket|failed|worker-shutdown/.test(reason)) return 'dropped';
   return 'talked';
+}
+
+/** True when Lisa filed an estimate during the call (her createEstimate tool). */
+export function filedEstimate(message) {
+  const msgs = message?.artifact?.messages || message?.messages || message?.call?.messages || [];
+  if (!Array.isArray(msgs)) return false;
+  return msgs.some(x => (x?.toolCalls || []).some(t => t?.function?.name === 'createEstimate'));
+}
+
+/**
+ * Whether a finished call earns the follow-up texts, and why.
+ *   estimate_filed          Lisa wrote it up, nothing to chase
+ *   customer_declined       they said no (v1.96.3, _lib/said-no.js): hired someone
+ *                           else, cancelled, not interested, called by mistake.
+ *                           `said` is the words that decided it.
+ *   voicemail_or_no_answer  they never heard us, so yes
+ *   no_engagement           under 5 words: a hang-up or a wrong number
+ *   engaged_no_booking      they talked and nothing was booked, so yes
+ */
+export function dripDecision(message) {
+  if (filedEstimate(message)) return { drip: false, reason: 'estimate_filed' };
+  const said = callSaidNo(message);
+  if (said) return { drip: false, reason: 'customer_declined', said };
+  if (['voicemail', 'no-answer', 'customer-did-not-answer'].includes(endedReasonOf(message))) {
+    return { drip: true, reason: 'voicemail_or_no_answer' };
+  }
+  const wordCount = customerWords(message).split(/\s+/).filter(w => w.length > 1).length;
+  if (wordCount < 5) return { drip: false, reason: 'no_engagement' };
+  return { drip: true, reason: 'engaged_no_booking' };
 }
 
 /** First name for a greeting, or null. */

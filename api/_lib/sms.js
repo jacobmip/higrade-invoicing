@@ -149,6 +149,25 @@ export async function alreadySentMessage(phone, body) {
   return (await res.json()).length > 0;
 }
 
+// Stamps every unsent, unstopped follow-up text for this number as stopped
+// (sms_drip_queue, migration 101). Matches on the last ten digits since the
+// queue stores whatever format Vapi dialled. `reason` is 'customer_replied'
+// for any text back, 'customer_declined' when they told Lisa no on a call
+// (v1.96.3). Throws on a failed write; callers catch, it is never fatal.
+export async function stopDrip(phone, reason = 'customer_replied') {
+  const last10 = String(phone || '').replace(/\D/g, '').slice(-10);
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (last10.length < 10 || !key) return;
+  const r = await fetch(
+    `${supabaseUrl()}/rest/v1/sms_drip_queue?phone=like.*${last10}&sent_at=is.null&stopped_at=is.null`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', apikey: key, Authorization: `Bearer ${key}` },
+      body: JSON.stringify({ stopped_at: new Date().toISOString(), stop_reason: reason }),
+    });
+  if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
+}
+
 // True when ANY outbound text went to this phone in the last `minutes`. A
 // second guard on top of alreadySentMessage(), for texts whose body varies
 // (the booking confirmation) so a Vapi retry cannot send it twice. Fails

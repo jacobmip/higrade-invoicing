@@ -19,13 +19,14 @@
 // Security: Vapi lets you set custom headers on a server URL. Send
 // x-webhook-secret matching SMS_WEBHOOK_SECRET, or append ?k=<secret>.
 
-import { callOutcome, followUpTexts, topicFromContext } from './_lib/call-followup.js';
+import { callOutcome, followUpTexts, topicFromContext, dripDecision, filedEstimate } from './_lib/call-followup.js';
+import { callSaidNo } from './_lib/said-no.js';
 import { fixFiledAddress } from './_lib/address-split.js';
 import { verifyAddress, clientAddressFields } from './_lib/address-verify.js';
 import { telegramNotify } from './_lib/convert-estimate.js';
 import {
   rpc, getSetting, readBody, fullUrl, webhookSecret, secretMatches, sendTwilioSms,
-  alreadySentMessage, recentOutboundSms, recordSmsSnapshot, supabaseUrl,
+  alreadySentMessage, recentOutboundSms, recordSmsSnapshot, supabaseUrl, stopDrip,
 } from './_lib/sms.js';
 import { recordCall, handleRecordingRequest } from './_lib/call-recording.js';
 import { knownNameForPhone } from './_lib/known-name.js';
@@ -229,49 +230,17 @@ function extractSeconds(p) {
 
 // True when Lisa called createEstimate during the call.
 function extractFiledEstimate(p) {
-  const m = p?.message || p || {};
-  const msgs = m?.artifact?.messages || m?.messages || m?.call?.messages || [];
-  if (!Array.isArray(msgs)) return false;
-  return msgs.some(x => (x?.toolCalls || []).some(t => t?.function?.name === 'createEstimate'));
+  return filedEstimate(p?.message || p || {});
 }
 
-// Decides from the transcript whether an outbound call earns the drip. The
-// reason is logged and returned in the response; sms_drip_queue has no column
-// for it and the schema is deliberately unchanged.
-const OPT_OUT_TERMS = [
-  "don't call", 'do not call', 'stop calling', 'leave me alone',
-  'not interested', 'remove me', 'take me off', 'do not contact',
-  'already have a plumber', 'already hired', 'found someone', 'got someone',
-  'wrong number', 'stop texting', 'unsubscribe',
-];
-
+// Decides from the transcript whether a call earns the drip. The decision
+// itself is dripDecision() in _lib/call-followup.js, where it is tested. Until
+// v1.96.3 "the customer said no" was a list of fifteen exact phrases here, and
+// "not looking for a plumber, the call was a mistake" was not one of them
+// (Winston, 2026-12-16: three texts after he said no). The reason is logged
+// and returned in the response; sms_drip_queue only records why a row stopped.
 function shouldQueueDrip(message) {
-  const endedReason = message?.endedReason || message?.call?.endedReason || '';
-  const msgs = message?.artifact?.messages || [];
-
-  // Never drip if an estimate was filed.
-  if (extractFiledEstimate({ message })) return { drip: false, reason: 'estimate_filed' };
-
-  const customerText = (Array.isArray(msgs) ? msgs : [])
-    .filter(m => m?.role === 'user')
-    .map(m => m.message || m.content || '')
-    .join(' ')
-    .toLowerCase();
-
-  if (OPT_OUT_TERMS.some(t => customerText.includes(t))) {
-    return { drip: false, reason: 'customer_opted_out' };
-  }
-
-  // Voicemail or no answer: they never heard anything, so always drip.
-  if (['voicemail', 'no-answer', 'customer-did-not-answer'].includes(endedReason)) {
-    return { drip: true, reason: 'voicemail_or_no_answer' };
-  }
-
-  // Under 5 meaningful words is an immediate hang-up or a wrong number.
-  const wordCount = customerText.split(/\s+/).filter(w => w.length > 1).length;
-  if (wordCount < 5) return { drip: false, reason: 'no_engagement' };
-
-  return { drip: true, reason: 'engaged_no_booking' };
+  return dripDecision(message);
 }
 
 // Same word count shouldQueueDrip() uses, as its own function so the lead gate
@@ -503,6 +472,19 @@ export default async function handler(req, res) {
     return json(res, 200, { ok: true, skipped: 'blacklisted client' });
   }
 
+  // ─── They told Lisa no on this call (v1.96.3) ────────────────────────────
+  // Hired someone else, cancelled, not interested, called by mistake
+  // (_lib/said-no.js). Nothing automatic goes to them after this: follow-up
+  // texts still queued from an earlier call stop here, and the branches below
+  // send no kickoff and start no new ones. The call is still recorded and
+  // mailed, and an inbound one still files its lead, so Jake can see it.
+  const saidNoWords = callSaidNo(params?.message || params || {});
+  if (saidNoWords) {
+    console.log('[vapi-call-ended] customer said no, no follow-ups', { to, callId, said: saidNoWords });
+    try { await stopDrip(to, 'customer_declined'); }
+    catch (e) { console.error('[vapi-call-ended] stop drip failed:', e.message || e); }
+  }
+
   // ─── Safety net: never lose a caller who hung up ─────────────────────────
   // Lisa files the estimate at the END of the call, once she has everything,
   // which is what produces complete, correctly priced estimates. The cost is
@@ -622,7 +604,8 @@ export default async function handler(req, res) {
     // well as Vapi's reason. A voicemail greeting used to count as the
     // customer talking, and Jay got "Sorry we got cut off" (2026-12-07).
     const outcome = callOutcome(message);
-    const blocked = decision.reason === 'estimate_filed' || decision.reason === 'customer_opted_out';
+    // A no outranks a voicemail-looking outcome: they must not be texted.
+    const blocked = decision.reason === 'estimate_filed' || decision.reason === 'customer_declined';
     const drip = !blocked && (decision.drip || outcome === 'voicemail' || outcome === 'no_answer');
     console.log('[vapi-call-ended] drip decision', { to, callId, drip, reason: decision.reason, outcome });
     if (!drip) {
@@ -699,6 +682,10 @@ export default async function handler(req, res) {
         twilioSid: sentC?.sid || null, twilioStatus: sentC?.status || null,
         matchedClient: loggedC?.client_name || null,
       });
+    }
+    // A caller who said no gets no "send your address and photos" either.
+    if (saidNoWords) {
+      return json(res, 200, { ok: true, skipped: 'caller said they do not need us: no kickoff, no drip', said: saidNoWords });
     }
     // The kickoff and drip are templates for a stranger ("send your address
     // and photos", "sorry we got cut off"). A customer already on file has a
