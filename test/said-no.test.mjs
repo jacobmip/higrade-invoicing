@@ -52,6 +52,9 @@ test('REAL texts and Yelp messages that said no', () => {
 test('other ways of saying it', () => {
   for (const said of [
     "No, I'm not looking for a plumber, I think I called by mistake",
+    // v1.96.5: "never mind" and "not anymore" are the no, not a turn.
+    'Never mind, we found another plumber. Thanks',
+    'Not anymore, I hired someone else yesterday',
     'Sorry, wrong number',
     'we went with another company',
     'We decided to go with someone else, thanks',

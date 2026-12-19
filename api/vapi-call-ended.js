@@ -21,7 +21,7 @@
 
 import { callOutcome, followUpTexts, topicFromContext, dripDecision, filedEstimate } from './_lib/call-followup.js';
 import { callSaidNo } from './_lib/said-no.js';
-import { fileCallback } from './_lib/callback-queue.js';
+import { fileCallback, cancelCallbacksOnNo } from './_lib/callback-queue.js';
 import { fixFiledAddress } from './_lib/address-split.js';
 import { verifyAddress, clientAddressFields } from './_lib/address-verify.js';
 import { telegramNotify } from './_lib/convert-estimate.js';
@@ -485,6 +485,8 @@ export default async function handler(req, res) {
     console.log('[vapi-call-ended] customer said no, no follow-ups', { to, callId, said: saidNoWords });
     try { await stopDrip(to, 'customer_declined'); }
     catch (e) { console.error('[vapi-call-ended] stop drip failed:', e.message || e); }
+    // Nor are they rung: a call back still waiting for them is cancelled.
+    await cancelCallbacksOnNo({ phone: to, said: saidNoWords, notify: telegramNotify });
   }
 
   // ─── Safety net: never lose a caller who hung up ─────────────────────────
@@ -551,11 +553,11 @@ export default async function handler(req, res) {
     summary: extractSummary(params), transcript: extractTranscript(params),
   });
 
-  // ─── A callback owed after this call (v1.96.4) ───────────────────────────
+  // ─── A callback owed after this call (v1.96.4, v1.96.5) ──────────────────
   // "Bad time, call me back at 2" (Judy, 2026-12-16: nothing recorded it and
-  // no call was made). Lisa's own call is queued again for that time; a
-  // callback only Jake can make is one Telegram to him. Decided and recorded
-  // in _lib/callback-queue.js. A no outranks it: nobody who declined is rung
+  // no call was made). Lisa makes every call back herself, whoever rang whom,
+  // and Jake gets one Telegram (his rule, 2026-12-18). Decided and recorded in
+  // _lib/callback-queue.js. A no outranks it: nobody who declined is rung
   // again. Runs before the booked-customer return, since a booked customer can
   // be promised a call too.
   let queuedRow;
@@ -657,6 +659,8 @@ export default async function handler(req, res) {
   let kickoffSent = false;
   const inboundDrip = async () => {
     if (onFile) return { queued: 0, reason: 'caller is an existing client' };
+    // Lisa is calling them back. That call decides its own follow-up texts.
+    if (callback?.scheduled) return { queued: 0, reason: 'callback_scheduled' };
     const decision = shouldQueueDrip(params?.message || params || {});
     console.log('[vapi-call-ended] inbound drip decision', { to, callId, drip: decision.drip, reason: decision.reason });
     if (!decision.drip) return { queued: 0, reason: decision.reason };

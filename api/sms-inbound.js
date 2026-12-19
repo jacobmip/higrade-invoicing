@@ -49,6 +49,7 @@ import { handleChangeOrderReply, sendChangeOrder, previewChangeOrder } from './_
 import { proposeInBackground } from './_lib/lead-estimate.js';
 import { draftYelpReply, logYelpBusinessMessage, setYelpPhone, generateYelpBump, sendYelpMessage } from './_lib/yelp-agent.js';
 import { yelpFollowUpStopped } from './_lib/yelp-followup-stop.js';
+import { cancelCallbacksOnNo, cancelCallbacksOnYelpNo } from './_lib/callback-queue.js';
 import { placeCheckinCall } from './_lib/ivr-checkin.js';
 import { sendPaidReceipt } from './_lib/receipt.js';
 import { lisaMoveVisit } from './_lib/visit-move.js';
@@ -209,6 +210,8 @@ async function appSend(req, res) {
     // (secret or session). Returns { should_send, reply }; the Zap posts it.
     // Sends nothing itself. See ./_lib/yelp-agent.js.
     if (params.op === 'yelp_reply') {
+      // A no written on Yelp cancels a call back Lisa was set to make (v1.96.5).
+      await cancelCallbacksOnYelpNo({ leadId: params.lead_id, text: params.message, notify: telegramNotify });
       const r = await draftYelpReply(params);
       if (r && typeof r.reply === 'string') r.content = r.reply; // same text under Zapier's name
       return jsonOut(res, r.ok ? 200 : (r.error && /required/.test(r.error) ? 400 : 502), r);
@@ -438,6 +441,9 @@ export default async function handler(req, res) {
   // Before everything else, and never fatal to the message itself.
   try { await stopDrip(from); }
   catch (e) { console.error('[sms-inbound] stop drip failed:', e.message || e); }
+  // A text that says no (or STOP) also cancels a call back Lisa was set to
+  // make to this number (v1.96.5). Never fatal, and it never throws.
+  await cancelCallbacksOnNo({ phone: from, text: body, notify: telegramNotify });
 
   try {
     const secret = await webhookSecret();

@@ -1,5 +1,21 @@
 # HI Grade Invoicing — Changelog
 
+## v1.96.5 — 2026-12-18
+
+- **Lisa makes every call back herself.** v1.96.4 had her return only a callback asked for on a call she placed, once, and sent the rest to Jake. Jake, the same day: "No, if a customer request a call back I want Lisa to do it. I still want notification via telegram though."
+  - **A call they placed** now gets a call back from Lisa too: a caller who asks for one ("can someone call me back after 5?"), and a caller Lisa told "we'll call you back shortly" when nobody could take a transfer. The new `call_queue` row says why she is calling ("Calling them back as they asked when they rang us on Wednesday 12:05 PM"), carries their words and Vapi's summary of that call as office context (sentences naming money removed), and points at the estimate that call filed.
+  - **No time said**: two hours later when they asked, thirty minutes when Lisa said "shortly". A vague time that would land outside calling hours moves to 9 the next morning. v1.96.4 sent these to Jake.
+  - **They push it back again**: Lisa calls again (`queued_by` `callback 2`, `callback 3`). v1.96.4 stopped after one.
+  - **A newer request replaces** a call back already waiting for that number, instead of being dropped.
+  - **Jake still gets one Telegram every time**, "Callback set", with who, when, their words, the call number to cancel and the customer's number in case he would rather make it himself.
+  - **Still not scheduled, and he is told why ("Callback not set")**: a clock time they named outside calling hours (8 AM to 7 PM is his brake, and ringing at a different time is not what they asked), more than a week out, a fourth push-back in a row, Lisa promising again on a call back when they had not asked (two missed transfers in a row would otherwise ring forever), a call where only the summary says one is owed, and a sales call ("have the owner call me back about your Google listing").
+  - **A no cancels it.** A customer who declines after asking for a call back, on a later call, by text (including STOP) or on Yelp, has the waiting call cancelled and Jake is told once (`cancelCallbacksOnNo`, `cancelCallbacksOnYelpNo` in `api/_lib/callback-queue.js`, called from `api/vapi-call-ended.js` and `api/sms-inbound.js`). v1.96.4 would still have rung them.
+  - **A request made at the start of a long call is kept.** v1.96.4 dropped any request more than 8 turns from the end. The reader (`api/_lib/callback.js`) now drops one only when the call settled it: they said "actually now is fine", or a visit was booked before they hung up.
+  - `api/_lib/said-no.js`: "never mind, we found another plumber" was not read as a no, because "never" counted as a word that turns the phrase around. "Never mind" and "not anymore" no longer do. Found by the new text test. Re-run over every stored call, text and Yelp message: the same 14 flagged as before the change, nothing new.
+  - A new inbound caller who is getting a call back still gets the "send your address and photos" text, but no "just checking in" texts are queued behind it.
+  - What Lisa says did not change: no prompt, no text and no reply path, so the replay suite was not run.
+  - Tests: `test/callback.test.mjs` (31), `test/said-no.test.mjs` (two sentences added). `test/schedule-request.test.mjs` still fails with and without this change.
+
 ## v1.96.4 — 2026-12-18
 
 - **A callback promised on a phone call was written down nowhere.** 2026-12-16: Lisa rang Judy back about a voicemail. Judy said it was a bad time, Lisa asked when would be better, Judy said "maybe 2 o'clock", Lisa said mahalo and hung up. No call was made at 2. The generic "when you're ready, reply here" text went out the next day and Judy answered that she had hired another plumber. Jake, 2026-12-18: "fix that asap".

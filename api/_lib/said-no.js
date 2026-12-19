@@ -87,7 +87,9 @@ const SUMMARY_RE = rx(SUMMARY), SUMMARY_FIXED_RE = rx(SUMMARY_FIXED);
 
 // Words that turn a guarded phrase around, when they sit just before it in the
 // same sentence.
-const TURNED = /\b(?:haven'?t|have not|hasn'?t|has not|hadn'?t|didn'?t|did not|don'?t|do not|couldn'?t|could not|can'?t|cannot|unable to|never|not|if|unless|until|before|once|when|whether|in case|how (?:long|soon|much)|or)\b[^.?!;]{0,25}$/;
+// "Never mind" and "not anymore" are the no itself, not a turn: "never mind,
+// we found another plumber" read as "never found another plumber" until v1.96.5.
+const TURNED = /\b(?:haven'?t|have not|hasn'?t|has not|hadn'?t|didn'?t|did not|don'?t|do not|couldn'?t|could not|can'?t|cannot|unable to|never(?! ?mind)|not(?! any ?more)|if|unless|until|before|once|when|whether|in case|how (?:long|soon|much)|or)\b[^.?!;]{0,25}$/;
 // A repair that is history, not today's answer.
 const HISTORY = /^[^.?!]{0,30}\b(?:last (?:year|month|week|time|summer|winter)|ago|before|previously|back in|in (?:19|20)\d\d|but|and now|and it|again)\b/;
 

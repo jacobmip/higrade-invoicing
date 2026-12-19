@@ -13,8 +13,8 @@
 //                          and the time when one was given
 //   callbackNotice(...)    the one Telegram line Jake gets about it
 //
-// What happens next is _lib/callback-queue.js: Lisa's own callback is queued
-// for that time, anything else is one Telegram to Jake.
+// What happens next is _lib/callback-queue.js: Lisa makes the call back
+// herself and Jake gets one Telegram about it.
 //
 // Pure functions, no I/O. A new phrasing goes in here, with its sentence added
 // to test/callback.test.mjs. A customer who said no is not handled here: the
@@ -229,6 +229,11 @@ const NOT_A_REQUEST = /\b(?:\w+n't|do not|did not|never|stop|quit|no need to|nob
 const THEY_WILL_CALL = /\b(?:i'?ll|i will|i can|i'm going to|i am going to|i'm gonna|let me|we'?ll|we will|can i|could i|i'd rather|i would rather|i'll have to)\s+(?:just\s+|have to\s+)?(?:give you(?: guys)? a (?:call|ring)|call|ring|phone|get back to)\b/i;
 const REFUSES = /\b(?:don'?t|do not|no need to|please don'?t|stop|never)\s+(?:call|bother|contact)/i;
 
+// After they asked: they took it back, or a visit got booked on this call.
+const TAKEN_BACK = /\b(?:now is (?:fine|okay|ok|good)|now's (?:fine|okay|ok|good)|now works|go ahead|never ?mind|actually,? (?:i have|i've got) (?:a |some )?(?:minute|time))\b/i;
+const BOOKED = /\byou(?:'re| are) all set for\b|\b(?:booked|scheduled) (?:you )?(?:in )?for\b/i;
+const settledAfter = (turns, i) => turns.slice(i + 1).some((t) => (t.who === 'customer' ? TAKEN_BACK : BOOKED).test(t.text));
+
 // The call summary saying we owe a call. Whose call it is must be plain:
 // "asked them to call back" is the customer's to make, not ours.
 const SUMMARY_OURS = new RegExp([
@@ -301,8 +306,9 @@ export function callbackAsk(message, { now = null, hours = [8, 19] } = {}) {
       if (!(customer && customer.i === i && customer.when && !when)) customer = { i, quote: clip(t.text), when };
     }
   });
-  // Asked early, then the call carried on and sorted itself out.
-  if (customer && customer.i < turns.length - 8) customer = null;
+  // They asked, then the call carried on and sorted itself out: "actually now
+  // is fine", or a visit was booked before they hung up.
+  if (customer && settledAfter(turns, customer.i)) customer = null;
 
   const owed = sentences(summary).find((s) => SUMMARY_OURS.test(s));
   if (!customer && !lisa && !owed) return null;
@@ -340,43 +346,48 @@ export function prettyPhone(phone) {
 }
 
 /**
- * The one Telegram message about a callback.
- *   scheduled      Lisa will make the call herself; queueId is the call's number
- *   reason         why she will not, when not scheduled:
- *                  'inbound'          they called us, so the call back is Jake's
- *                  'no_time'          asked, no time Lisa could use
- *                  'outside_hours'    the time is outside calling hours
- *                  'second_callback'  she already called back once
- *                  'not_hers'         the first call was not one she may repeat
- *                  'queue_failed'     she tried to schedule it and could not
+ * The one Telegram message about a callback. Jake gets it every time (his
+ * words, 2026-12-18: "I still want notification via telegram though").
+ *   scheduled   Lisa will make the call at `when`; queueId is the call's number
+ *   picked      nobody said a clock time, so `when` is her pick
+ *   reason      why she has not scheduled it:
+ *               'outside_hours'   they named a time outside calling hours
+ *               'too_far'         more than a week out
+ *               'too_many'        `count` call backs in a row already
+ *               'second_promise'  Lisa promised again on a call back, and they
+ *                                 had not asked
+ *               'summary_only'    only the call summary says one is owed
+ *               'sales_call'      they rang to sell something
+ *               'queue_failed'    she tried to schedule it and could not
  */
-export function callbackNotice({ ask, name, phone, scheduled, queueId, reason, topic, estimateId, now = new Date(), hours = [8, 19] }) {
-  const who = firstName(name) || `The caller at ${prettyPhone(phone)}`;
-  const at = ask.when ? ` ${whenLabel(ask.when, now)}` : '';
+export function callbackNotice({ ask, name, phone, inbound = false, scheduled, when = null, picked = false, queueId, reason, count, topic, estimateId, now = new Date(), hours = [8, 19] }) {
+  const first = firstName(name);
+  const who = first || `The caller at ${prettyPhone(phone)}`;
+  const whom = first || 'a caller';
+  const at = when ? whenLabel(when, now) : '';
   const words = ask.by === 'summary' ? `Call summary: "${ask.quote}"`
     : ask.by === 'lisa' ? `She said: "${ask.quote}"`
       : `They said: "${ask.quote}"`;
-  const tail = [prettyPhone(phone), estimateId].filter(Boolean).join(', ');
+  const lead = ask.by === 'lisa' ? `Lisa told ${whom} we would call back.`
+    : inbound ? `${who} rang and asked for a call back.`
+      : `${who} asked Lisa to call back.`;
+  const ref = [prettyPhone(phone), estimateId].filter(Boolean).join(', ');
 
   if (scheduled) {
-    const lead = ask.by === 'lisa' ? `Lisa told ${firstName(name) || 'the customer'} she would call back${at}.` : `${who} asked Lisa to call back${at}.`;
-    return `Callback set. ${lead}${ask.approx ? ' No exact time was given, so that time is her pick.' : ''}\n${words}\n`
-      + `She will call then${topic ? ` about ${topic}` : ''}. To stop it, tell Lani: cancel call ${queueId}.`;
+    const time = picked ? `No exact time was said, so she will call ${at}.` : `She will call ${at}.`;
+    return `Callback set. ${lead} ${time}\n${words}\n`
+      + `${topic ? `It is about ${topic}. ` : ''}To stop it, tell Lani: cancel call ${queueId}. Their number: ${ref}.`;
   }
-  if (reason === 'inbound') {
-    const lead = ask.promise
-      ? `Lisa promised ${firstName(name) || 'a caller'} a callback on the phone${at}. Do it, or it is a broken promise.`
-      : `${who} asked on the phone for a call back${at}. Nobody is set to make it.`;
-    return `${lead}\n${ask.promise ? `She said: "${ask.promise}"` : words}\n${tail}`;
-  }
-  const hrs = `${hours[0] % 12 || 12} ${hours[0] < 12 ? 'AM' : 'PM'} to ${hours[1] % 12 || 12} ${hours[1] < 12 ? 'AM' : 'PM'}`;
+  const clock = (h) => `${h % 12 || 12} ${h < 12 || h === 24 ? 'AM' : 'PM'}`;
   const why = {
-    no_time: 'No time Lisa could use was given, so nothing is scheduled.',
-    outside_hours: `That is outside her calling hours (${hrs}) or too far out, so nothing is scheduled.`,
-    second_callback: 'Lisa already called back once, so she will not dial again on her own.',
-    not_hers: 'Lisa could not schedule it herself.',
+    outside_hours: `They asked for ${at.replace(/^(at|on) /, '')}, which is outside her calling hours (${clock(hours[0])} to ${clock(hours[1])}), so she has not scheduled it.`,
+    too_far: `They asked for ${at.replace(/^(at|on) /, '')}, more than a week out, so she has not scheduled it.`,
+    too_many: `That is ${count} call backs in a row, so Lisa has stopped there.`,
+    second_promise: 'That was already a call back, so she will not schedule another on her own.',
+    summary_only: 'Lisa could not find it in what was said on the call, so she has not scheduled one.',
+    sales_call: 'It looked like a sales call, so she has not scheduled one.',
     queue_failed: 'Lisa tried to schedule it and could not.',
   }[reason] || 'Nothing is scheduled.';
-  const lead = ask.by === 'customer' ? `${who} asked for a callback${at}.` : `${who} was told on the phone they would get a call back${at}.`;
-  return `${lead} ${why}\n${words}\n${tail}`;
+  const head = reason === 'summary_only' ? `A call summary says ${whom} is owed a call back.` : lead;
+  return `Callback not set. ${head} ${why}\n${words}\n${ref}`;
 }
