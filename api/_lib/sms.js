@@ -153,7 +153,9 @@ export async function alreadySentMessage(phone, body) {
 // (sms_drip_queue, migration 101). Matches on the last ten digits since the
 // queue stores whatever format Vapi dialled. `reason` is 'customer_replied'
 // for any text back, 'customer_declined' when they told Lisa no on a call
-// (v1.96.3). Throws on a failed write; callers catch, it is never fatal.
+// (v1.96.3), 'callback_scheduled' when Lisa is calling them back at a time
+// they asked for (v1.96.4). Throws on a failed write; callers catch, it is
+// never fatal.
 export async function stopDrip(phone, reason = 'customer_replied') {
   const last10 = String(phone || '').replace(/\D/g, '').slice(-10);
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;

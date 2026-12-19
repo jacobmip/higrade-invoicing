@@ -21,6 +21,7 @@
 
 import { callOutcome, followUpTexts, topicFromContext, dripDecision, filedEstimate } from './_lib/call-followup.js';
 import { callSaidNo } from './_lib/said-no.js';
+import { fileCallback } from './_lib/callback-queue.js';
 import { fixFiledAddress } from './_lib/address-split.js';
 import { verifyAddress, clientAddressFields } from './_lib/address-verify.js';
 import { telegramNotify } from './_lib/convert-estimate.js';
@@ -330,12 +331,13 @@ const dripMessages = (name, missed = false) => [
 ];
 
 // The call_queue row this outbound call was dialled from (app chat, Telegram
-// runner or the Yelp follow-up script), for its name and follow-up topic.
+// runner or the Yelp follow-up script), for its name and follow-up topic, and
+// for the callback step, which repeats it at the time the customer asked for.
 async function callQueueRow(callId) {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!key || !callId) return null;
   try {
-    const r = await fetch(`${supabaseUrl()}/rest/v1/call_queue?vapi_call_id=eq.${encodeURIComponent(callId)}&select=client_name,context,purpose&limit=1`,
+    const r = await fetch(`${supabaseUrl()}/rest/v1/call_queue?vapi_call_id=eq.${encodeURIComponent(callId)}&select=id,phone,client_name,context,purpose,invoice_id,queued_by,approval&limit=1`,
       { headers: { apikey: key, Authorization: `Bearer ${key}` } });
     const rows = r.ok ? await r.json().catch(() => []) : [];
     return rows?.[0] || null;
@@ -549,6 +551,25 @@ export default async function handler(req, res) {
     summary: extractSummary(params), transcript: extractTranscript(params),
   });
 
+  // ─── A callback owed after this call (v1.96.4) ───────────────────────────
+  // "Bad time, call me back at 2" (Judy, 2026-12-16: nothing recorded it and
+  // no call was made). Lisa's own call is queued again for that time; a
+  // callback only Jake can make is one Telegram to him. Decided and recorded
+  // in _lib/callback-queue.js. A no outranks it: nobody who declined is rung
+  // again. Runs before the booked-customer return, since a booked customer can
+  // be promised a call too.
+  let queuedRow;
+  const getQueueRow = async () => (queuedRow !== undefined ? queuedRow : (queuedRow = await callQueueRow(callId)));
+  const callback = saidNoWords ? null : await fileCallback({
+    message: params?.message || params || {},
+    phone: to, callId, outbound,
+    getQueueRow,
+    getName: async () => extractName(params) || await knownNameForPhone(to),
+    estimateId: rescued?.estimate_id || null,
+    notify: telegramNotify,
+  });
+  if (callback) console.log('[vapi-call-ended] callback', { to, callId, ...callback });
+
   // ─── Call archive email ──────────────────────────────────────────────────
   // Vapi keeps the recording and transcript on its own servers and nothing
   // linked them to the business. This mails the transcript after every call so
@@ -608,11 +629,18 @@ export default async function handler(req, res) {
     const blocked = decision.reason === 'estimate_filed' || decision.reason === 'customer_declined';
     const drip = !blocked && (decision.drip || outcome === 'voicemail' || outcome === 'no_answer');
     console.log('[vapi-call-ended] drip decision', { to, callId, drip, reason: decision.reason, outcome });
+    // Lisa is calling them back at the time they asked for. The follow-up
+    // texts ("when you're ready, reply here") would land before that call and
+    // read as if nobody heard them. The callback call makes its own decision
+    // when it ends.
+    if (callback?.scheduled) {
+      return json(res, 200, { ok: true, skipped: 'callback scheduled: no follow-up texts', callback, outcome });
+    }
     if (!drip) {
       return json(res, 200, { ok: true, skipped: `outbound call: no drip (${decision.reason})`, outcome });
     }
     try {
-      const queued = await callQueueRow(callId);
+      const queued = await getQueueRow();
       const name = queued?.client_name || extractCustomerName(params);
       const texts = followUpTexts({ name, topic: topicFromContext(queued?.context), outcome });
       const sent = await startDrip({ to, callId, name, secret: expected, texts });

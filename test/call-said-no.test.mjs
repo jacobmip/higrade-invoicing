@@ -86,8 +86,9 @@ test('outbound, they talked and booked nothing: the follow-up still goes out', a
   const world = stubWorld();
   const res = await callEnded({
     outbound: true, number: '+18085550144', endedReason: 'assistant-ended-call',
-    userLines: ['Hi, yes this is she.', 'I am at work right now, can you call me back at 2 PM today?', 'Okay thank you.'],
-    summary: 'The customer needs water heater and plumbing work. She asked us to call her back at 2 PM today.',
+    // Not a request for a call back: that is its own path (test/callback.test.mjs).
+    userLines: ['Hi, yes this is she.', 'I am at work right now and I have to check my schedule before I pick a day.', 'Okay thank you.'],
+    summary: 'The customer needs water heater and plumbing work. She will check her schedule before booking.',
   });
   assert.equal(res.body.drip_reason, 'engaged_no_booking');
   assert.equal(world.texts().length, 1);
