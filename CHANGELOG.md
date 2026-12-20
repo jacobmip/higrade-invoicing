@@ -1,5 +1,14 @@
 # HI Grade Invoicing — Changelog
 
+## v1.97.0 — 2026-12-20
+
+- **Reminders that fire when Jake arrives somewhere.** Jake: "remind me next time in Kailua." Lani cannot see where his phone is, so the phone reports instead: a Shortcuts automation on his iPhone ("When I arrive at Kailua") opens the new edge route `api/arrive.js` with a place and a private key.
+  - Every reminder waiting for that place goes out as **one** Telegram message, then they are removed. A reminder is removed only after Telegram confirms delivery, so a failed send tries again on the next arrival.
+  - A place with nothing waiting sends nothing, and a wrong key sends nothing.
+  - It is not tracking: the route only ever hears "arrived at a place he set up".
+  - The reminders and the key live in `settings` (`place_reminders`, `arrive_secret`); Lani manages them with `AI-OS/scripts/place_remind.py`. No migration, no change to any screen.
+  - Edge route, so the 12 nodejs function count is unchanged. Test: `test/arrive.test.mjs`.
+
 ## v1.96.5 — 2026-12-18
 
 - **Lisa makes every call back herself.** v1.96.4 had her return only a callback asked for on a call she placed, once, and sent the rest to Jake. Jake, the same day: "No, if a customer request a call back I want Lisa to do it. I still want notification via telegram though."
