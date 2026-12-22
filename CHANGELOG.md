@@ -1,5 +1,18 @@
 # HI Grade Invoicing — Changelog
 
+## v1.98.0 — 2026-12-22
+
+Jake: "My app is taking a long time to load again. It's on the white screen for a decent amount of time. Sometimes I have to force it and reopen it."
+
+- **No more white screen at launch.** Three things held the page blank before any of the app ran, and all three depended on signal:
+  - The Google Fonts stylesheet was render-blocking, so nothing painted until Google answered. It now loads without blocking (`index.html`).
+  - The page was empty until the 1.5 MB bundle had downloaded and parsed. `index.html` now paints the navy HI GRADE PLUMBING splash itself, straight away. Customer routes (`/v/`, `/sign`, `/co/`, `/welcome`, `/approve-call`) skip it.
+  - The service worker waited on the network for the HTML with no limit. It now gives the network 2 seconds, then serves the last good copy and finishes the fetch in the background (`public/sw.js`). This is the hang that needed a force-close.
+- **A release no longer makes the next two launches slow.** The service worker deleted every cache each time it activated, and it changes on every release, so the bundle the phone had just downloaded was thrown away and pulled again on the next open. It now keeps the newest 36 bundle files and prunes older ones.
+- **A missing bundle can no longer be cached as a web page.** `vercel.json` answers any unknown path with `index.html`, so a bundle file that no longer exists came back as a 200 HTML page and would have been stored under the bundle's name. `/assets/` responses that are HTML are not cached.
+- **Invoice and estimate lists load as you scroll.** Each list drew every card in all four of its columns at once, several hundred cards. Each column now draws 40 and adds 40 more as the page nears the bottom. Totals, the year headers' sums, the KPI strip and search still read the whole list. The position is remembered when coming back from a document and starts over when the search or year changes.
+- Test: `test/e2e/fast-launch.mjs` (splash with the bundle and fonts hanging, 40 then 80 then all cards, totals and search over the whole list, launch in about 2 s with the HTML stalled, bundle kept across a service worker update). The last three checks fail on the v1.97.0 service worker.
+
 ## v1.97.0 — 2026-12-20
 
 - **Reminders that fire when Jake arrives somewhere.** Jake: "remind me next time in Kailua." Lani cannot see where his phone is, so the phone reports instead: a Shortcuts automation on his iPhone ("When I arrive at Kailua") opens the new edge route `api/arrive.js` with a place and a private key.

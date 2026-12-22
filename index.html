@@ -21,7 +21,13 @@
       }
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <!-- v1.98.0: the font stylesheet must not block first paint. As a plain
+         rel="stylesheet" it held the whole page white until Google answered,
+         which on a weak signal was the white screen at launch. Loaded as
+         "print" it downloads without blocking, then switches itself on. -->
+    <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&family=Barlow+Condensed:wght@600;700&display=swap" rel="stylesheet"></noscript>
     <style>
       * { box-sizing: border-box; margin: 0; padding: 0; }
       /* Force every native element (buttons, inputs, textareas, selects) to
@@ -90,6 +96,19 @@
   </head>
   <body>
     <div id="root"></div>
+    <!-- v1.98.0: paint the navy splash before the bundle has downloaded and
+         parsed, so launch is never a blank white page. Same markup as the
+         splash App.jsx shows while the session resolves; React replaces it on
+         first render. Skipped on the customer-facing routes, which are light. -->
+    <script>
+      (function () {
+        var p = location.pathname;
+        if (p === '/sign' || p === '/welcome' || p === '/approve-call' || p.indexOf('/v/') === 0 || p.indexOf('/co/') === 0) return;
+        document.getElementById('root').innerHTML =
+          '<div style="display:flex;align-items:center;justify-content:center;height:100vh;background:#0a1628">' +
+          '<div style="color:#E8622A;font-family:\'Barlow Condensed\',sans-serif;font-weight:700;font-size:22px;letter-spacing:2px">HI GRADE PLUMBING</div></div>';
+      })();
+    </script>
     <script type="module" src="/src/main.jsx"></script>
     <script>
       if ('serviceWorker' in navigator) {
