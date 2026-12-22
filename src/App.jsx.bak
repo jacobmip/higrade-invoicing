@@ -8,6 +8,7 @@ import TeamMap from "./TeamMap.jsx";
 import { useActivityTracking } from "./activity.js";
 import { createPortal, flushSync } from "react-dom";
 import * as GCal from './googleCalendar.js';
+import { JOB_KINDS, visitKind, calJobWhat, buildCalendarEvent, buildCalendarPatch, findUnlinkedEventForVisit, calZonedParts } from '../api/_lib/calendar-event.js';
 import * as db from './db.js';
 import { sendLisaText, sendLisaYelp, queueLisaCall, approveLisaCall } from './lisaActions.js';
 import { supabase } from './supabase.js';
@@ -2015,16 +2016,6 @@ function ConfirmSendModal({ kind, invoice, client, onClose, onConfirm, sending }
 }
 
 
-// ─── Job kinds ─────────────────────────────────────────────────────────────
-// One colour system for the app and for Google. Google only accepts ids from
-// its own fixed palette on an event, so each hex here is the colour Google
-// actually draws for that id. Change one side without the other and the key on
-// the Calendar tab starts lying about what the blocks mean.
-const JOB_KINDS = {
-  job:       { label: "Job",       colorId: "7",  hex: "#039BE5" }, // Peacock
-  estimate:  { label: "Estimate",  colorId: "6",  hex: "#F4511E" }, // Tangerine
-  emergency: { label: "Emergency", colorId: "11", hex: "#D50000" }, // Tomato
-};
 const JOB_KIND_ORDER = ["job", "estimate", "emergency"];
 const FOLLOWUP_KIND = { label: "Follow-up", colorId: "5", hex: "#F6BF26" }; // Banana
 const GCAL_OTHER    = { label: "Other",     colorId: "8", hex: "#616161" }; // Graphite
@@ -2037,119 +2028,9 @@ const CAL_LEGEND = [
   ["other", GCAL_OTHER],
 ];
 
-// A visit's kind, falling back to the document type. Estimates colour as
-// estimates and invoices as jobs with nobody setting anything, so every visit
-// already on file has a kind without a migration or a backfill. `visits` is a
-// jsonb column, so the override this reads costs no schema change either.
-const visitKind = (invoice, v) =>
-  (v?.kind && JOB_KINDS[v.kind]) ? v.kind
-    : (invoice?.type === "estimate" ? "estimate" : "job");
-
-// The whole job site on one line. This used to be job_address.line1 alone,
-// which dropped the unit, the city and the zip — enough to send the Location
-// field's directions to the right street number on the wrong block.
-const calFullAddress = (a) =>
-  [a?.line1, a?.line2, a?.line3].map(s => String(s || "").trim()).filter(Boolean).join(", ");
-
-// What the work is, for the front of the title. The visit label wins, then the
-// first line item, so a title is never just a name and a document number.
-const CAL_WHAT_MAX = 30;
-function calJobWhat(invoice, v) {
-  const raw = ((v?.label || "").split("\n")[0].trim())
-    || ((invoice?.items?.[0]?.name || "").trim())
-    || "Plumbing";
-  // Item names carry their spec after a dash ("Water Heater Replacement –
-  // Electric 40gal"). Cut there first, then hard cap whatever is left.
-  const cut = raw.split(/\s[–—-]\s/)[0].trim() || raw;
-  return cut.length > CAL_WHAT_MAX ? cut.slice(0, CAL_WHAT_MAX - 1).trimEnd() + "…" : cut;
-}
-
-
-// ─── Calendar event body ────────────────────────────────────────────────────
-// Built exactly the way the server does it, so an appointment looks the same
-// whoever booked it. push_invoice_to_calendar() is the server-side twin;
-// migration 051 moves it to this same shape.
-//
-//   Title        Water Heater · Mike Johnson · EST0807
-//   Location     the full job site, so tapping it gives real directions
-//   Description  contact block, the scope as line-item names, the visit label,
-//                the private notes, then the document number
-//
-// The job site is deliberately NOT in the title. Google puts it in the Location
-// field, where it is tappable, and a second copy would only eat the characters
-// the work description needs.
-//
-// Module level on purpose. The schedule modal, the calendar reconciliation, the
-// follow-up modal and the assistant all create events, and when they each built
-// their own body the calendar read differently depending on which one ran.
-const CAL_SCOPE_MAX = 6;
-function buildCalendarEvent(invoice, v, fallbackMinutes) {
-  const startDt = new Date(`${v.start}:00`);
-  const endDt = new Date(startDt.getTime() + (Number(v.minutes) || fallbackMinutes || DEFAULT_JOB_MINUTES) * 60000);
-
-  const client = (invoice.client || "").trim();
-  const label = (v.label || "").trim();
-  const loc = calFullAddress(invoice.jobAddress);
-  const phone = (invoice.clientInfo?.phone || "").trim();
-  const notes = (invoice.internalNotes || "").trim();
-  const kind = visitKind(invoice, v);
-  // Was hardcoded to "Estimate" on the server, which labelled every invoice
-  // wrong. Read the document instead.
-  const docKind = invoice.type === "estimate" ? "Estimate" : "Invoice";
-
-  // Line-item NAMES only. The per-item `desc` is the scope of work written for
-  // the customer's paperwork; on a calendar block it is a wall of text. The
-  // name alone is the "what needs doing here" glance.
-  const names = (invoice.items || [])
-    .map(it => String(it.name || it.desc || "").split("\n")[0].trim())
-    .filter(Boolean);
-  const scope = names.slice(0, CAL_SCOPE_MAX).map(n => `• ${n}`);
-  if (names.length > CAL_SCOPE_MAX) scope.push(`…and ${names.length - CAL_SCOPE_MAX} more`);
-
-  return {
-    // Google strips newlines from a title, so every part here is single-line.
-    summary: [calJobWhat(invoice, v), client || "Job", invoice.id].filter(Boolean).join(" · "),
-    description: [
-      [client, phone, loc].filter(Boolean).join("\n"),
-      scope.length ? ["SCOPE", ...scope].join("\n") : "",
-      label,
-      notes,
-      invoice.id ? `${docKind} ${invoice.id}` : "",
-    ].filter(Boolean).join("\n\n"),
-    location: loc || undefined,
-    colorId: JOB_KINDS[kind].colorId,
-    start: { dateTime: startDt.toISOString(), timeZone: GCal.TZ },
-    end: { dateTime: endDt.toISOString(), timeZone: GCal.TZ },
-    // Stamps the event as this app's own on Google's side. The visit carries
-    // the same fact locally in `builtBy`, which is what the patch below reads;
-    // this copy is the one that survives if the local record is ever lost.
-    extendedProperties: { private: { builtBy: "app", kind } },
-  };
-}
-
-// What a reschedule sends to Google.
-//
-// Times and colour always. The TEXT only for events this app created. A booking
-// from Lisa the receptionist carries the caller's own words in its description
-// and the lead's address in its location, and those are worth more than this
-// app's template — replacing them was the original reason the description was
-// never patched at all.
-//
-// The cost of that blanket rule was that editing a job's notes or line items
-// never reached the calendar. `builtBy` is set on every event this app creates,
-// so its own bookings now stay current and Lisa's stay untouched. A visit from
-// before this change has no marker and is treated as hers, which is the safe
-// way to be wrong.
-function buildCalendarPatch(body, v, { titleChanged = false } = {}) {
-  const patch = { start: body.start, end: body.end, colorId: body.colorId };
-  if (titleChanged) patch.summary = body.summary;
-  if (v?.builtBy === "app") {
-    patch.summary = body.summary;
-    patch.description = body.description;
-    if (body.location) patch.location = body.location;
-  }
-  return patch;
-}
+// visitKind, buildCalendarEvent and buildCalendarPatch live in api/_lib/calendar-event.js
+// since v1.96.0, shared with the server's sync (api/_lib/visit-sync.js), so an
+// event looks the same whether the app or the server put it on the calendar.
 
 
 // ─── Calendar reconciliation ──────────────────────────────────────────────────
@@ -2173,39 +2054,10 @@ function buildCalendarPatch(body, v, { titleChanged = false } = {}) {
 // unscheduling on that guess would both be wrong. A later edit self-heals: the
 // PATCH 404s and falls back to creating a replacement.
 //
-// ─── Finding a visit's event when the visit lost its eventId ──────────────────
-// A writer outside the app (Lani, a script) can store a visit with no eventId
-// while a Google event for that booking already exists. Left alone, the sync
-// below creates a second event for the visit, and the first one is linked to
-// nothing, so the calendar draws it as a grey "Other" block next to the job.
-//
-// This finds that existing event instead: not already claimed by another visit,
-// and carrying the document number in its title or description, which every
-// writer puts there (the app, push_invoice_to_calendar, Lisa's Apps Script).
-// An exact start-time match wins; failing that, the one candidate on the same
-// day, since a booking is sometimes dragged within the day in Google. Two or
-// more candidates on that day and no exact match means no guess.
-function calEventMentions(ev, docId) {
-  if (!docId) return false;
-  const re = new RegExp(`\\b${String(docId).replace(/[^A-Za-z0-9]/g, "")}\\b`, "i");
-  return re.test(ev?.summary || "") || re.test(ev?.description || "");
-}
-
-function findUnlinkedEventForVisit(inv, visit, events, claimed) {
-  if (!visit?.start || !inv?.id) return null;
-  const date = visit.start.slice(0, 10);
-  const mins = (parseInt(visit.start.slice(11, 13), 10) || 0) * 60 + (parseInt(visit.start.slice(14, 16), 10) || 0);
-  const sameDay = [];
-  for (const ev of (events || [])) {
-    if (!ev?.id || claimed.has(ev.id)) continue;
-    const s = ev.start?.dateTime ? calZonedParts(ev.start.dateTime) : null;
-    if (!s || s.date !== date) continue;
-    if (!calEventMentions(ev, inv.id)) continue;
-    if (s.minutes === mins) return ev;
-    sameDay.push(ev);
-  }
-  return sameDay.length === 1 ? sameDay[0] : null;
-}
+// Since v1.96.0 the server runs rules 1 and 2 too, the moment any writer saves
+// a visit (api/_lib/visit-sync.js, fired by migration 134's trigger), so a job
+// booked from Telegram reaches Google without this app being open. This sweep
+// stays as the second line: it also adopts strays and follows drags in Google.
 
 // Every event id some visit already points at. An event in this set belongs
 // to its visit and is never adopted by another.
@@ -8742,19 +8594,6 @@ const calParseYmd = (s) => { const [y, m, d] = s.split("-").map(Number); return 
 const calAddDays = (d, n) => { const c = new Date(d); c.setDate(c.getDate() + n); return c; };
 const calStartOfWeek = (d) => calAddDays(d, -d.getDay());
 
-// Google returns instants with an offset. Read them back in Hawaii time rather
-// than the device's zone, so an event never lands on the wrong day or hour for
-// someone whose phone is travelling.
-function calZonedParts(iso) {
-  const dt = new Date(iso);
-  if (isNaN(dt)) return null;
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: GCal.TZ, year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", hour12: false,
-  }).formatToParts(dt).reduce((a, p) => (p.type !== "literal" ? { ...a, [p.type]: p.value } : a), {});
-  const hour = parseInt(parts.hour, 10) % 24; // hour12:false renders midnight as 24
-  return { date: `${parts.year}-${parts.month}-${parts.day}`, minutes: hour * 60 + parseInt(parts.minute, 10) };
-}
 
 const calFmtTime = (mins) => {
   const h = Math.floor(mins / 60), m = mins % 60;
