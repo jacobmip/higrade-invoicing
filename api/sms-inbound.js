@@ -35,7 +35,7 @@
 // checked before a customer sees it. It lives on this route because the
 // project is at Vercel Hobby's 12-function cap.
 
-import { hawaiiLocalToDate } from './_lib/call-followup.js';
+import { hawaiiLocalToDate, hawaiiLabel } from './_lib/call-followup.js';
 import {
   rpc, readBody, fullUrl, webhookSecret, secretMatches, validateTwilioSignature, twilioAuthToken,
   rehostTwilioMedia, getSetting, sendTwilioSms, supabaseUrl, stopDrip,
@@ -154,6 +154,134 @@ async function appPlaceCall(res, user, params) {
   return jsonOut(res, 200, { ok: true, id, callId: id, approvalLink, phone, duplicate, outbound_calls_enabled: callsOn });
 }
 
+// `op: 'cancel_call'` from the AI chat: call off a queued call before it dials.
+//
+// v1.99.0. Until this existed Lisa could place a call and had no way to take
+// one back. On 2026-12-23 she queued a call Jake never asked for and then told
+// him to "ask Lani to delete the queued call", which is not something he should
+// have to do at 1 AM from his phone.
+//
+// Only a row that has not gone out can be called off. 'calling' means Vapi
+// already has it and the customer's phone may be ringing this second, so that
+// is refused out loud instead of reporting a success that changed nothing: the
+// conditional filter matches no row and we read the row back to say which
+// state it is really in. An UPDATE that matches nothing is not an error in
+// PostgREST, so without that read this would always look like it worked.
+async function appCancelCall(res, user, params) {
+  const id = Number(params.call_id);
+  if (!Number.isInteger(id) || id <= 0) return jsonOut(res, 400, { error: 'call_id must be the queue number' });
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) return jsonOut(res, 500, { error: 'Server not configured' });
+  const headers = { 'Content-Type': 'application/json', apikey: key, Authorization: `Bearer ${key}` };
+  const base = `${supabaseUrl()}/rest/v1/call_queue`;
+  const who = user?.email || user?.id || 'app chat';
+  const why = String(params.reason || '').trim().slice(0, 200);
+
+  const upd = await fetch(`${base}?id=eq.${id}&status=in.(queued,suggested)`, {
+    method: 'PATCH',
+    headers: { ...headers, Prefer: 'return=representation' },
+    body: JSON.stringify({
+      status: 'cancelled',
+      approval: 'denied',
+      outcome: `Cancelled by ${who}${why ? `: ${why}` : ''}`.slice(0, 900),
+    }),
+  });
+  if (!upd.ok) return jsonOut(res, 502, { error: `Could not cancel the call (${upd.status})` });
+  const rows = await upd.json().catch(() => []);
+  if (rows?.length) {
+    return jsonOut(res, 200, { ok: true, cancelled: true, id, phone: rows[0].phone, name: rows[0].client_name });
+  }
+
+  const cur = await fetch(`${base}?id=eq.${id}&select=id,status,phone,client_name&limit=1`, { headers });
+  const row = cur.ok ? (await cur.json().catch(() => []))?.[0] : null;
+  if (!row) return jsonOut(res, 404, { ok: false, cancelled: false, error: `There is no call #${id}.` });
+  return jsonOut(res, 409, {
+    ok: false, cancelled: false, id, status: row.status,
+    error: row.status === 'calling'
+      ? `Call #${id} is already dialing. It is too late to call it off.`
+      : `Call #${id} is already ${row.status}, so there is nothing to cancel.`,
+  });
+}
+
+// `op: 'list_calls'` — what is waiting to dial, so Lisa can name a call before
+// cancelling it. call_queue is service-role only (migration 068), so the chat
+// cannot reach it with Jake's own token the way query_database reaches invoices.
+async function appListCalls(res, params) {
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) return jsonOut(res, 500, { error: 'Server not configured' });
+  const headers = { apikey: key, Authorization: `Bearer ${key}` };
+  const limit = Math.min(Math.max(Number(params.limit) || 20, 1), 50);
+  const r = await fetch(
+    `${supabaseUrl()}/rest/v1/call_queue?status=in.(queued,suggested,calling)`
+    + `&select=id,phone,client_name,purpose,status,approval,scheduled_for,queued_by`
+    + `&order=scheduled_for.asc&limit=${limit}`,
+    { headers },
+  );
+  if (!r.ok) return jsonOut(res, 502, { error: `Could not read the call queue (${r.status})` });
+  return jsonOut(res, 200, { ok: true, calls: (await r.json().catch(() => [])) || [] });
+}
+
+// `op: 'schedule_sms'` — a text Jake has approved now, sent later.
+//
+// v1.99.0. "Send it out at 8am" used to be dropped on the floor. send_sms
+// carries no time, so Lisa drafted the text, said nothing about the 8am, and
+// the draft sat in the chat waiting for a tap that was supposed to happen
+// while Jake was asleep.
+//
+// kind 'scheduled' (migration 137) is the part that matters: a follow-up drip
+// stops the moment the customer replies, but a receipt link Jake asked for at
+// 8 must still go out if they texted "thanks" at 7. stopDrip() only clears
+// kind 'drip'.
+//
+// AI-OS scripts/sms_drip.py is the sender and it ticks hourly on the hour, so
+// a time is rounded UP to the next tick and the REAL send time is returned.
+// Asking for 8:00 sends at 8:00. Asking for 8:30 sends at 9:00 and says 9:00,
+// rather than letting Jake believe it went out at 8:30.
+const DRIP_TICK_MS = 3600e3;
+
+async function appScheduleSms(res, user, params) {
+  const to = toE164(params.to || params.phone);
+  const body = String(params.body || params.message || '').trim();
+  if (!to) return jsonOut(res, 400, { error: 'phone must be a US number' });
+  if (!body) return jsonOut(res, 400, { error: 'the message is empty' });
+  if (body.length > 1500) return jsonOut(res, 400, { error: 'message too long' });
+
+  const asked = hawaiiLocalToDate(String(params.when || ''));
+  if (!asked) return jsonOut(res, 400, { error: 'when must be YYYY-MM-DDTHH:MM Hawaii time' });
+  if (asked.getTime() < Date.now() - 60e3) {
+    return jsonOut(res, 400, { error: 'that time has already passed' });
+  }
+  // Up to the next tick the runner will actually wake on.
+  const sendAt = new Date(Math.ceil(asked.getTime() / DRIP_TICK_MS) * DRIP_TICK_MS);
+
+  if (String(await getSetting('sms_outbound_enabled') || 'false').toLowerCase() !== 'true') {
+    return jsonOut(res, 409, { error: 'Outbound texting is switched off (sms_outbound_enabled).' });
+  }
+
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!key) return jsonOut(res, 500, { error: 'Server not configured' });
+  const headers = { 'Content-Type': 'application/json', apikey: key, Authorization: `Bearer ${key}` };
+  const ins = await fetch(`${supabaseUrl()}/rest/v1/sms_drip_queue`, {
+    method: 'POST',
+    headers: { ...headers, Prefer: 'return=representation' },
+    body: JSON.stringify({
+      phone: to, message: body, scheduled_at: sendAt.toISOString(),
+      kind: 'scheduled', scheduled_by: String(user?.email || user?.id || 'app chat').slice(0, 120),
+      invoice_id: String(params.invoice_id || '').trim() || null,
+    }),
+  });
+  const rows = await ins.json().catch(() => null);
+  if (!ins.ok || !rows?.[0]?.id) {
+    return jsonOut(res, 502, { error: `Could not schedule the text: ${JSON.stringify(rows).slice(0, 200)}` });
+  }
+  return jsonOut(res, 200, {
+    ok: true, id: rows[0].id, phone: to,
+    scheduledFor: sendAt.toISOString(),
+    scheduledLabel: hawaiiLabel(sendAt),
+    rounded: sendAt.getTime() !== asked.getTime(),
+  });
+}
+
 async function recordSmsSnapshot(invoiceId, to, note) {
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!key) throw new Error('Server not configured');
@@ -264,6 +392,20 @@ async function appSend(req, res) {
     if (params.op === 'place_call') {
       if (!user) return jsonOut(res, 403, { error: 'admin only' });
       return await appPlaceCall(res, user, params);
+    }
+    // v1.99.0: the other half of placing a call. Session only, like place_call.
+    if (params.op === 'cancel_call') {
+      if (!user) return jsonOut(res, 403, { error: 'admin only' });
+      return await appCancelCall(res, user, params);
+    }
+    if (params.op === 'list_calls') {
+      if (!user) return jsonOut(res, 403, { error: 'admin only' });
+      return await appListCalls(res, params);
+    }
+    // v1.99.0: a text Jake approved now and wants sent at a set time.
+    if (params.op === 'schedule_sms') {
+      if (!user) return jsonOut(res, 403, { error: 'admin only' });
+      return await appScheduleSms(res, user, params);
     }
     // Contractor IVR check-in/out: dials at once (see ./_lib/ivr-checkin.js). Session only.
     if (params.op === 'ivr_checkin') {

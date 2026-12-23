@@ -1,5 +1,17 @@
 # HI Grade Invoicing — Changelog
 
+## v1.99.0 — 2026-12-23
+
+Jake, at 1 AM: "You scheduled a call and now you can't cancel it?!" — and before that, "Where are you getting that phone number from? Don't do anything without me confirming first."
+
+- **Nothing calls a customer until Jake taps Call.** `place_call` used to take the approval token it had just been handed and spend it itself, on every call, with nobody in the path. The 96-bit token, the Telegram APPROVE and the approval link were all real and all bypassed; inside calling hours with no time set, the server then dialed Vapi immediately, so Lisa deciding to ring somebody *was* the phone ringing. It now puts a card in the chat with the number, the reason she will read out and the time, exactly the way email, texts and Yelp have worked since v1.56.0. The prompt had told her to confirm in words for months, which is why the new guard is structural and has a test that reads the source.
+- **Lisa can cancel a call.** `cancel_call` and `pending_calls`. She had no way to undo a call she had placed, which is why she told Jake to go and ask Lani to delete a row at 1 AM. A call that is already dialing is reported as such, never silently "cancelled": PostgREST treats an update that matched nothing as a success, so the row is read back.
+- **Cancel on a call card now cancels the call.** It used to just hide the card. That is how calls 27 and 28 sat in the queue from 2 November to 23 December.
+- **"Send it at 8am" actually schedules it.** `schedule_sms`. A time on a text was silently dropped: Lisa drafted it, said nothing about the time, and the draft sat in the chat waiting for a tap that was meant to happen while Jake was asleep. He approves the wording now and it sends itself at the time. The sender wakes on the hour, so the time rounds up and the card shows the real one rather than letting him believe it went at 8:30.
+- **A scheduled text is not cancelled by the customer texting first.** Two separate stop rules would have eaten it, and the second was the dangerous one: the sender stops a follow-up when the number has an invoice, and a receipt link goes *by definition* to someone who has an invoice. Both now skip texts Jake scheduled himself (migration 137).
+- **"Turn off outbound calls" is something Lisa can do.** `lisa_switch` gained a `calls` channel. It is deliberately not part of "Lisa off", so pausing her replies does not quietly stop the dialer as well.
+- Dropped the `approve_call` tool: it was advertised to the model with no implementation behind it, so calling it only ever returned "Unknown tool".
+
 ## v1.98.0 — 2026-12-22
 
 Jake: "My app is taking a long time to load again. It's on the white screen for a decent amount of time. Sometimes I have to force it and reopen it."

@@ -23,7 +23,7 @@ import { supabase, SUPABASE_URL, SUPABASE_ANON_KEY } from './supabase.js';
 import { api } from './apiBase.js';
 import { canonicalMethod } from './paymentMethods.js';
 import { logAiChat } from './db.js';
-import { sendLisaText, queueLisaCall, approveLisaCall, checkinCall } from './lisaActions.js';
+import { sendLisaText, queueLisaCall, checkinCall, cancelLisaCall, pendingLisaCalls, scheduleLisaText } from './lisaActions.js';
 import { runChangeOrderAction, jobInvoiceId } from './ChangeOrders.jsx';
 import { newTurnId, saveCheckpoint, clearCheckpoint } from './agentResume.js';
 import { sentBy } from './messageAttribution.js';
@@ -847,32 +847,77 @@ async function placeCall(input, ctx) {
   if (r.duplicate) {
     return { ok: true, queued: true, dialing: false, call_id: r.id, note: r.text };
   }
-  // Extract the token from the approval link and dial immediately.
-  // The server decides when it dials: now only inside calling hours and
-  // when its time has come (api/approve-call.js, v1.91.0).
-  let dialing = false;
-  let vapiCallId = null;
-  let approval = null;
-  try {
-    const token = r.approvalLink ? new URL(r.approvalLink).searchParams.get('token') : null;
-    if (token) {
-      approval = await approveLisaCall({ callToken: token });
-      dialing = approval.dialing === true;
-      vapiCallId = approval.vapiCallId || null;
-    }
-  } catch (e) {
-    console.warn('[placeCall] approval failed, call is queued:', e.message || e);
-  }
-  const who = input.name || input.phone;
-  const note = dialing ? `Dialing ${who} now.`
-    : approval?.scheduledLabel
-      ? `Call to ${who} is set for ${approval.scheduledLabel} Hawaii time${approval.reason === 'outbound calls are switched off' ? ', but outbound calls are switched off right now, so it will wait until they are turned on' : ''}.`
-      : `Call to ${who} is queued but not approved yet.`;
-  return { ok: true, queued: true, dialing, call_id: r.id, vapiCallId, scheduled_for: approval?.scheduledFor || null, note };
+  // The call is FILED, not approved. Jake taps Call on the card and only then
+  // does anything dial.
+  //
+  // Until v1.99.0 this function read the approval token straight back out of
+  // the link it had just been handed and spent it, every time, with no human
+  // anywhere in the path. That defeated the whole approval design: the
+  // 96-bit token, the Telegram APPROVE, the link. Inside calling hours with a
+  // call that had no future time on it, api/approve-call.js went on to dial
+  // Vapi immediately, so Lisa deciding to ring a customer WAS the phone
+  // ringing. On 2026-12-23 she queued a call Jake never asked for off an old
+  // screenshot, in a turn about invoice totals.
+  //
+  // Email, texts and Yelp have all required a tap since v1.56.0. Calls are the
+  // loudest thing she can do and were the only one that did not.
+  const token = r.approvalLink ? new URL(r.approvalLink).searchParams.get('token') : null;
+  return {
+    ok: true, queued: true, dialing: false, call_id: r.id,
+    note: 'Call is filed and NOT approved. Jake taps Call on the card to dial it. '
+      + 'Do not say you called, are calling, or have scheduled a call; say the card is there for him.',
+    card: {
+      type: 'confirm_call', callId: r.id, callToken: token,
+      phone: input.phone, name: input.name || null, about: input.about,
+      context: input.context || null, when: input.when || null,
+      outboundCallsEnabled: r.outbound_calls_enabled !== false,
+    },
+  };
 }
 
 // The contractor's IVR check-in line. No confirm step: Jake saying "call to
 // check in" is the instruction, and the call talks only to a robot.
+// Call off a queued call. The other half of place_call: filing one and being
+// unable to take it back is how Lisa ended up telling Jake to go ask Lani to
+// delete a row at 1 AM (2026-12-23).
+async function cancelCall(input) {
+  const id = Number(input.call_id);
+  if (!Number.isInteger(id) || id <= 0) return { error: 'Which call? Use pending_calls to get its number.' };
+  try {
+    const r = await cancelLisaCall({ callId: id, reason: input.reason });
+    return { ok: true, cancelled: true, call_id: id, note: r.text };
+  } catch (e) {
+    // "already dialing" / "already cancelled" come back as errors on purpose:
+    // Lisa must not report a cancel that did not happen.
+    return { error: e?.message || String(e) };
+  }
+}
+
+// What is still waiting to dial, with the numbers cancel_call needs.
+async function pendingCalls(input) {
+  const calls = await pendingLisaCalls({ limit: input.limit });
+  if (!calls.length) return { ok: true, calls: [], note: 'Nothing is queued to dial.' };
+  return { ok: true, count: calls.length, calls };
+}
+
+// A text Jake approves now and sends later. Returns a card: the wording still
+// gets his eyes and his tap, it is only the SEND that waits for the clock.
+async function scheduleSms(input, ctx) {
+  const id = String(input.document_id || '').trim().toUpperCase();
+  const inv = id ? ctx.getData().invoices.find(i => i.id === id) : null;
+  const phone = String(input.phone || '').trim();
+  const message = String(input.message || '').trim();
+  const when = String(input.when || '').trim();
+  if (!message) return { error: 'The message is empty.' };
+  if (!when) return { error: 'What time should it go out? Hawaii time, YYYY-MM-DDTHH:MM.' };
+  return {
+    ok: true, sent: false, scheduled: false,
+    note: 'Draft shown to Jake with the send time. Nothing is scheduled until he taps it. '
+      + 'Do not say it is scheduled; say the draft is ready and name the time.',
+    card: { type: 'confirm_sms', phone, message, invoiceId: inv?.id || null, sendAt: when },
+  };
+}
+
 async function ivrCheckin(input) {
   try {
     const r = await checkinCall({
@@ -903,26 +948,45 @@ function sendDocumentEmail(input, ctx) {
 // sms_autoreply_enabled (texts to 808-444-5450). Missing reads as on for Yelp,
 // off for texts, matching how each server reads it. Phone calls are not covered:
 // Vapi answers 444-5450 regardless.
+// 'calls' is the outbound dialer's own brake (settings.outbound_call_hours is
+// the other one). It is deliberately NOT part of 'all': "Lisa off" means stop
+// auto-replying, and silently cutting the dialer at the same time would hide a
+// change Jake did not ask for. He asks for calls by name. v1.99.0 added it
+// because Lisa had to tell him to go into Settings and flip it himself.
 const LISA_KEYS = { yelp: 'yelp_autoreply_enabled', texts: 'sms_autoreply_enabled' };
+const CALLS_KEY = 'outbound_calls_enabled';
 async function lisaSwitch(input) {
-  const channel = ['yelp', 'texts', 'all'].includes(input.channel) ? input.channel : 'all';
-  const keys = channel === 'all' ? Object.keys(LISA_KEYS) : [channel];
+  const channel = ['yelp', 'texts', 'all', 'calls'].includes(input.channel) ? input.channel : 'all';
+  const keys = channel === 'all' ? Object.keys(LISA_KEYS) : channel === 'calls' ? [] : [channel];
   if (typeof input.on === 'boolean') {
     for (const k of keys) {
       const { error } = await supabase.from('settings')
         .upsert({ key: LISA_KEYS[k], value: input.on ? 'true' : 'false' }, { onConflict: 'key' });
       if (error) return { error: `Could not switch ${k}: ${error.message}` };
     }
+    if (channel === 'calls') {
+      const { error } = await supabase.from('settings')
+        .upsert({ key: CALLS_KEY, value: input.on ? 'true' : 'false' }, { onConflict: 'key' });
+      if (error) return { error: `Could not switch outbound calls: ${error.message}` };
+    }
   }
-  const { data, error } = await supabase.from('settings').select('key,value').in('key', Object.values(LISA_KEYS));
+  const { data, error } = await supabase.from('settings').select('key,value').in('key', [...Object.values(LISA_KEYS), CALLS_KEY]);
   if (error) return { error: `Could not read Lisa's switches: ${error.message}` };
-  const val = (k) => data.find((r) => r.key === LISA_KEYS[k])?.value;
+  const val = (k) => data.find((r) => r.key === k)?.value;
   const status = {
-    yelp: String(val('yelp') ?? 'true').toLowerCase() !== 'false' ? 'on' : 'off',
-    texts: String(val('texts') ?? 'false').toLowerCase() === 'true' ? 'on' : 'off',
+    yelp: String(val(LISA_KEYS.yelp) ?? 'true').toLowerCase() !== 'false' ? 'on' : 'off',
+    texts: String(val(LISA_KEYS.texts) ?? 'false').toLowerCase() === 'true' ? 'on' : 'off',
+    outbound_calls: String(val(CALLS_KEY) ?? 'false').toLowerCase() === 'true' ? 'on' : 'off',
     phone: 'on (not switchable here: Lisa answers 808-444-5450 calls regardless)',
   };
-  return { ok: true, changed: typeof input.on === 'boolean' ? keys : [], status };
+  return {
+    ok: true,
+    changed: typeof input.on === 'boolean' ? (channel === 'calls' ? ['calls'] : keys) : [],
+    status,
+    ...(channel === 'calls' && input.on === false
+      ? { note: 'Queued calls stay in the queue and dial nothing while this is off. Use cancel_call to drop one for good.' }
+      : {}),
+  };
 }
 
 // One timeline per client across every channel (migration 122).
@@ -998,6 +1062,9 @@ const TOOLS = {
   send_sms: sendSms,
   send_yelp: sendYelp,
   place_call: placeCall,
+  cancel_call: cancelCall,
+  pending_calls: pendingCalls,
+  schedule_sms: scheduleSms,
   ivr_checkin: ivrCheckin,
   delete_document: deleteDocument,
   lisa_switch: lisaSwitch,
@@ -1007,7 +1074,7 @@ const TOOLS = {
 const WRITE_TOOLS = new Set([
   'create_client', 'update_client', 'add_job_site', 'create_document', 'add_line_items', 'update_line_item',
   'remove_line_item', 'update_document', 'record_payment', 'save_price', 'schedule_job',
-  'send_document_email', 'send_sms', 'send_yelp', 'place_call', 'ivr_checkin', 'delete_document', 'draft_change_order', 'lisa_switch',
+  'send_document_email', 'send_sms', 'send_yelp', 'place_call', 'cancel_call', 'schedule_sms', 'ivr_checkin', 'delete_document', 'draft_change_order', 'lisa_switch',
 ]);
 
 // What the chat shows while a tool runs.
@@ -1039,7 +1106,10 @@ const PROGRESS = {
   send_sms: (i) => `Drafting a text to ${i.phone || 'customer'}`,
   send_yelp: (i) => `Drafting a Yelp message${i.name ? ` to ${i.name}` : ''}`,
   draft_change_order: (i) => `Writing a change order on ${i.document_id || 'the invoice'}`,
-  place_call: (i) => `Dialing ${i.name || i.phone || 'customer'}…`,
+  place_call: (i) => `Getting a call to ${i.name || i.phone || 'the customer'} ready…`,
+  cancel_call: (i) => `Cancelling call #${i.call_id || ''}`.trim(),
+  pending_calls: 'Checking the call queue',
+  schedule_sms: (i) => `Drafting a text to ${i.phone || 'customer'}`,
   ivr_checkin: (i) => `Calling the check-in line (${i.action === 'out' ? 'out' : 'in'})…`,
   delete_document: (i) => `Deleting ${i.document_id || 'document'}`,
 };

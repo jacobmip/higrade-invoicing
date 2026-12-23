@@ -163,7 +163,10 @@ export const SUPABASE_URL = 'http://stub'; export const SUPABASE_ANON_KEY = 'stu
   'lisaActions.js': `export const sendLisaText = async () => ({ ok: true });
 export const queueLisaCall = async () => ({ ok: true });
 export const approveLisaCall = async () => ({ ok: true });
-export const checkinCall = async () => ({ ok: true });`,
+export const checkinCall = async () => ({ ok: true });
+export const cancelLisaCall = async () => ({ ok: true, text: 'cancelled' });
+export const pendingLisaCalls = async () => ([]);
+export const scheduleLisaText = async () => ({ ok: true, text: 'scheduled' });`,
   'ChangeOrders.jsx': `export const runChangeOrderAction = async () => ({ ok: true });
 export const jobInvoiceId = () => null;`,
 };

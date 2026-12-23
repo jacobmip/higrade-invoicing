@@ -4,7 +4,11 @@
 //
 // Both go through /api/sms-inbound with the admin session (the 12-function cap
 // leaves no room for a route of their own). A text sends at once; a call is only
-// QUEUED, and the AI-OS runner will not dial without Jake's Telegram approval.
+// QUEUED, and nothing dials it until Jake taps Call on the card in the chat.
+//
+// v1.99.0 added the other half of a call: cancelLisaCall and pendingLisaCalls,
+// because until then placing a call was a one-way door. Lisa could queue one
+// and had no tool to take it back.
 
 import { supabase } from './supabase.js';
 import { api } from './apiBase.js';
@@ -67,6 +71,38 @@ export async function queueLisaCall({ phone, name, about, context, invoiceId, wh
   else if (!out.outbound_calls_enabled) text += ' Outbound calls are switched off right now, so it will wait until that is turned on.';
   if (!out.duplicate && out.approvalLink) text += ` Approval link (live once Lisa asks): ${out.approvalLink}`;
   return { ...out, text };
+}
+
+// Call off a queued call. Only a row that has not dialled can be cancelled;
+// the server says so plainly when it is too late rather than reporting a
+// success that changed nothing.
+export async function cancelLisaCall({ callId, reason }) {
+  const id = Number(callId);
+  if (!Number.isInteger(id) || id <= 0) throw new Error('Which call? I need its queue number.');
+  const out = await post({ op: 'cancel_call', call_id: id, reason });
+  const who = out.name ? `${out.name} at ${out.phone}` : out.phone || `call #${id}`;
+  return { ...out, text: `Call #${id} to ${who} is cancelled. It will not dial.` };
+}
+
+// What is still waiting to dial. call_queue is service-role only, so this
+// cannot go through query_database with Jake's own token.
+export async function pendingLisaCalls({ limit } = {}) {
+  const out = await post({ op: 'list_calls', limit });
+  return out.calls || [];
+}
+
+// A text Jake has approved the wording of, sent at a time he chose. The
+// server rounds the time up to the hour the sender actually wakes on and
+// returns the real time, which is what the chat must repeat back to him.
+export async function scheduleLisaText({ phone, message, when, invoiceId }) {
+  const p = String(phone || '').trim();
+  const body = String(message || '').trim();
+  if (digits(p).length < 10) throw new Error('A phone number is needed to schedule a text.');
+  if (!body) throw new Error('The message is empty.');
+  if (!when) throw new Error('What time should it go out?');
+  const out = await post({ op: 'schedule_sms', to: p, body, when, invoice_id: invoiceId });
+  const note = out.rounded ? ' (the sender wakes on the hour, so that is the first run after the time you asked for)' : '';
+  return { ...out, text: `Text to ${p} is scheduled for ${out.scheduledLabel} Hawaii time${note}. Nothing goes out before then.` };
 }
 
 // The contractor's check-in robot line. Dials at once; no approval step.

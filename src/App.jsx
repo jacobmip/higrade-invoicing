@@ -10,7 +10,7 @@ import { createPortal, flushSync } from "react-dom";
 import * as GCal from './googleCalendar.js';
 import { JOB_KINDS, visitKind, calJobWhat, buildCalendarEvent, buildCalendarPatch, findUnlinkedEventForVisit, calZonedParts } from '../api/_lib/calendar-event.js';
 import * as db from './db.js';
-import { sendLisaText, sendLisaYelp, queueLisaCall, approveLisaCall } from './lisaActions.js';
+import { sendLisaText, sendLisaYelp, queueLisaCall, approveLisaCall, cancelLisaCall, scheduleLisaText } from './lisaActions.js';
 import { supabase } from './supabase.js';
 import { api } from './apiBase.js';
 import { canImportContacts, pickContact } from './contacts.js';
@@ -2975,9 +2975,22 @@ function GlobalAIModal({ data, getData, userLabel, userId, openDocId, msgs, setM
               {m.card?.type === "co_draft" && <SendDraftCard draft={m.card.draft}
                 onUpdate={(patch) => setMsgs(p => p.map((x, j) => j === i ? { ...x, card: { ...x.card, draft: { ...x.card.draft, ...patch } } } : x))}
                 sendSms={async () => { throw new Error('not used'); }} />}
-              {m.card?.type === "confirm_sms" && <SendDraftCard draft={{ kind: "sms", phone: m.card.phone, message: m.card.message, invoiceId: m.card.invoiceId, status: m.card.status || "draft", result: m.card.result }}
+              {m.card?.type === "confirm_sms" && <SendDraftCard draft={{ kind: "sms", phone: m.card.phone, message: m.card.message, invoiceId: m.card.invoiceId, sendAt: m.card.sendAt, status: m.card.status || "draft", result: m.card.result }}
                 onUpdate={(patch) => setMsgs(p => p.map((x, j) => j === i ? { ...x, card: { ...x.card, ...patch } } : x))}
+                scheduleSms={({ phone, message, when, invoiceId }) => scheduleLisaText({ phone, message, when, invoiceId })}
                 sendSms={({ phone, message, invoiceId }) => sendLisaText({ phone, message, invoice: invoiceId ? data.invoices.find(x => x.id === invoiceId) : null })} />}
+              {/* v1.99.0: a call is the loudest thing Lisa can do and was the only
+                  outbound channel with no tap. Nothing dials until this card is
+                  tapped; Cancel calls the queued row off rather than hiding it. */}
+              {m.card?.type === "confirm_call" && <SendDraftCard draft={{ kind: "call", callId: m.card.callId, callToken: m.card.callToken, phone: m.card.phone, name: m.card.name, about: m.card.about, when: m.card.when, outboundCallsEnabled: m.card.outboundCallsEnabled, status: m.card.status || "draft", result: m.card.result }}
+                onUpdate={(patch) => setMsgs(p => p.map((x, j) => j === i ? { ...x, card: { ...x.card, ...patch } } : x))}
+                placeCall={async ({ callToken }) => {
+                  const r = await approveLisaCall({ callToken });
+                  return { text: r?.dialing ? `Calling ${m.card.name || m.card.phone} now.`
+                    : r?.scheduledLabel ? `Set to call ${m.card.name || m.card.phone} at ${r.scheduledLabel} Hawaii time.`
+                    : `Approved. ${m.card.name || m.card.phone} will be called.` };
+                }}
+                cancelCall={({ callId, reason }) => cancelLisaCall({ callId, reason })} />}
               {m.card?.type === "confirm_yelp" && <SendDraftCard draft={{ kind: "yelp", name: m.card.name, message: m.card.message, status: m.card.status || "draft", result: m.card.result }}
                 onUpdate={(patch) => setMsgs(p => p.map((x, j) => j === i ? { ...x, card: { ...x.card, ...patch } } : x))}
                 sendYelp={({ message }) => sendLisaYelp({ leadId: m.card.leadId, name: m.card.name, message })} />}
@@ -13714,8 +13727,13 @@ export default function App() {
       setDataNow(d => ({ ...d, invoices: d.invoices.map(i => i.id === inv.id ? updated : i) }));
       return { invoice: updated, visit: v, calendarError, calendarConnected: gcalAuthed && GCal.isConfigured() };
     }
-    // Lisa's outbound actions. A text sends at once; a call is only queued and
-    // waits for Jake's Telegram approval. Both return the line the chat shows.
+    // Lisa's outbound actions in the per-invoice chat. A text sends at once; a
+    // call is only FILED. This path has always stopped there -- it never
+    // approved anything -- so it did not have the hole the global agent had,
+    // where place_call spent its own approval token (fixed in v1.99.0).
+    // Nothing on a timer dials an app-chat row: only queued_by 'callback' and
+    // 'yelp_followup' are picked up by the two-minute job, which is why calls
+    // 27 and 28 sat here from 2 November. Both return the line the chat shows.
     if (parsed.action === "send_sms" || parsed.action === "place_call") {
       const phone = String(parsed.phone || "").trim();
       const inv = parsed.invoiceId ? data.invoices.find(i => i.id === parsed.invoiceId) : null;

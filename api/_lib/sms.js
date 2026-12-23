@@ -156,12 +156,20 @@ export async function alreadySentMessage(phone, body) {
 // (v1.96.3), 'callback_scheduled' when Lisa is calling them back at a time
 // they asked for (v1.96.4). Throws on a failed write; callers catch, it is
 // never fatal.
+//
+// ONLY kind 'drip' (v1.99.0, migration 137). This stop rule exists because a
+// customer who has already replied should not keep getting "just checking in"
+// — it is about Lisa's own automatic follow-ups. A text JAKE scheduled is a
+// different thing: he wrote it, approved the wording and chose the time, so a
+// customer texting in beforehand must not quietly cancel it. Without the kind
+// filter, asking for a receipt link at 8 AM and getting a "thanks" at 7 would
+// silently delete the 8 AM text and nobody would be told.
 export async function stopDrip(phone, reason = 'customer_replied') {
   const last10 = String(phone || '').replace(/\D/g, '').slice(-10);
   const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (last10.length < 10 || !key) return;
   const r = await fetch(
-    `${supabaseUrl()}/rest/v1/sms_drip_queue?phone=like.*${last10}&sent_at=is.null&stopped_at=is.null`,
+    `${supabaseUrl()}/rest/v1/sms_drip_queue?phone=like.*${last10}&sent_at=is.null&stopped_at=is.null&kind=eq.drip`,
     {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json', apikey: key, Authorization: `Bearer ${key}` },

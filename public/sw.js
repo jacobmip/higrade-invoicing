@@ -1,4 +1,4 @@
-// v1.98.0
+// v1.99.0
 // Service worker for HI Grade Invoicing.
 // Strategy:
 //   - HTML (navigation): network-first, so a fresh deploy shows up on the very

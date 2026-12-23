@@ -2,7 +2,13 @@
 // Nothing is sent until Jake taps Send; Cancel sends nothing.
 //
 //   draft.kind 'sms'           { phone, message, invoiceId }   the text is editable
+//                              with sendAt (YYYY-MM-DDTHH:MM Hawaii) the button
+//                              schedules it instead of sending it now (v1.99.0)
 //   draft.kind 'yelp'          { name, message }  posted in their Yelp thread (sendYelp)
+//   draft.kind 'call'          { callId, callToken, phone, name, about, when }
+//                              Lisa ringing a customer. Nothing dials until
+//                              Send; Cancel calls the queued row off for good
+//                              rather than just hiding the card (v1.99.0).
 //   draft.kind 'change_order'  { coId, invoiceId, label, total, email, phone }
 //                              shows the exact email (rendered) and text the
 //                              server would send, with Email / Text choices
@@ -19,7 +25,7 @@ const label = { fontSize: 11, fontWeight: 700, color: '#6677aa', letterSpacing: 
 const input = { width: '100%', boxSizing: 'border-box', padding: '8px 10px', border: '1.5px solid #dde2ee', borderRadius: 8, fontSize: 14, fontFamily: "'Barlow', sans-serif", background: '#fff' };
 const btn = (primary) => ({ flex: primary ? 2 : 1, border: primary ? 'none' : '1.5px solid #dde2ee', background: primary ? NAVY : '#fff', color: primary ? '#fff' : NAVY, borderRadius: 8, padding: '9px 0', fontSize: 13, fontWeight: 700, cursor: 'pointer' });
 
-export default function SendDraftCard({ draft, onUpdate, sendSms, sendYelp }) {
+export default function SendDraftCard({ draft, onUpdate, sendSms, sendYelp, scheduleSms, placeCall, cancelCall }) {
   const [phone, setPhone] = useState(draft.phone || '');
   const [message, setMessage] = useState(draft.message || '');
   const [email, setEmail] = useState(draft.email || '');
@@ -43,7 +49,17 @@ export default function SendDraftCard({ draft, onUpdate, sendSms, sendYelp }) {
   const send = async () => {
     setErr('');
     try {
-      if (draft.kind === 'sms') {
+      if (draft.kind === 'call') {
+        onUpdate({ status: 'sending' });
+        const r = await placeCall({ callId: draft.callId, callToken: draft.callToken });
+        onUpdate({ status: 'sent', result: r?.text || `Calling ${draft.name || draft.phone}.` });
+      } else if (draft.kind === 'sms' && draft.sendAt) {
+        if (!String(phone).replace(/\D/g, '').match(/\d{10}$/)) throw new Error('Enter a mobile number.');
+        if (!message.trim()) throw new Error('The message is empty.');
+        onUpdate({ status: 'sending' });
+        const r = await scheduleSms({ phone, message: message.trim(), when: draft.sendAt, invoiceId: draft.invoiceId });
+        onUpdate({ status: 'sent', phone, message: message.trim(), result: r?.text || `Scheduled for ${draft.sendAt}.` });
+      } else if (draft.kind === 'sms') {
         if (!String(phone).replace(/\D/g, '').match(/\d{10}$/)) throw new Error('Enter a mobile number.');
         if (!message.trim()) throw new Error('The message is empty.');
         onUpdate({ status: 'sending' });
@@ -68,18 +84,61 @@ export default function SendDraftCard({ draft, onUpdate, sendSms, sendYelp }) {
     }
   };
 
+  // A call card has a row in call_queue behind it, so Cancel has to call it off
+  // rather than just hide the card. Hiding it is how calls 27 and 28 sat queued
+  // from 2 November to 23 December. A failed cancel is shown, not swallowed:
+  // the one thing worse than a queued call is thinking you killed one.
+  const cancel = async () => {
+    if (draft.kind === 'call' && draft.callId && cancelCall) {
+      setErr('');
+      try {
+        onUpdate({ status: 'sending' });
+        await cancelCall({ callId: draft.callId, reason: 'Jake tapped Cancel on the call card' });
+      } catch (e) {
+        setErr(`The call is still queued: ${e.message || e}`);
+        onUpdate({ status: 'failed' });
+        return;
+      }
+    }
+    onUpdate({
+      status: 'cancelled',
+      result: draft.kind === 'call' ? 'Cancelled. That call will not dial.' : 'Cancelled. Nothing was sent.',
+    });
+  };
+
+  const sendLabel = draft.kind === 'call' ? 'Call' : draft.kind === 'sms' && draft.sendAt ? 'Schedule' : 'Send';
+  const busyLabel = draft.kind === 'call' ? 'Calling…' : draft.kind === 'sms' && draft.sendAt ? 'Scheduling…' : 'Sending…';
+
   return (
     <div style={box}>
       <div style={{ fontSize: 13, fontWeight: 700, color: '#1a1a1a', marginBottom: 8 }}>
-        Draft, not sent yet{draft.kind === 'change_order' ? ` · ${draft.label}${draft.total ? ` · ${draft.total}` : ''}` : ''}
+        {draft.kind === 'call' ? 'Not called yet' : draft.kind === 'sms' && draft.sendAt ? 'Draft, not scheduled yet' : 'Draft, not sent yet'}{draft.kind === 'change_order' ? ` · ${draft.label}${draft.total ? ` · ${draft.total}` : ''}` : ''}
       </div>
+      {draft.kind === 'call' && (
+        <>
+          <div style={label}>Calling</div>
+          <div style={{ fontSize: 15, fontWeight: 700, marginBottom: 2 }}>{draft.name || 'Unknown caller'}</div>
+          <div style={{ fontSize: 14, marginBottom: 8 }}>{draft.phone}</div>
+          <div style={label}>Reason Lisa reads out</div>
+          <div style={{ fontSize: 13, background: '#fff', border: '1.5px solid #dde2ee', borderRadius: 8, padding: 10, whiteSpace: 'pre-wrap' }}>{draft.about}</div>
+          {draft.when && <div style={{ fontSize: 12, color: '#666', marginTop: 8 }}>Set for {draft.when.replace('T', ' ')} Hawaii time.</div>}
+          <div style={{ fontSize: 11, color: '#999', marginTop: 6 }}>
+            {draft.outboundCallsEnabled === false
+              ? 'Outbound calls are switched off, so this waits until they are back on.'
+              : 'Nothing dials until you tap Call. Cancel calls it off for good.'}
+          </div>
+        </>
+      )}
       {draft.kind === 'sms' && (
         <>
           <div style={label}>To (mobile)</div>
           <input value={phone} onChange={e => setPhone(e.target.value)} inputMode="tel" style={input} disabled={!open} />
           <div style={{ ...label, marginTop: 8 }}>Text message</div>
           <textarea aria-label="Draft text message" value={message} onChange={e => setMessage(e.target.value)} rows={4} style={{ ...input, resize: 'vertical' }} disabled={!open} />
-          <div style={{ fontSize: 11, color: '#999', marginTop: 2 }}>{message.length} characters. Edit it here before sending.</div>
+          <div style={{ fontSize: 11, color: '#999', marginTop: 2 }}>
+            {message.length} characters. Edit it here before sending.
+            {draft.sendAt ? ` Goes out on its own at ${draft.sendAt.replace('T', ' ')} Hawaii time.` : ''}
+          </div>
         </>
       )}
       {draft.kind === 'yelp' && (
@@ -113,9 +172,9 @@ export default function SendDraftCard({ draft, onUpdate, sendSms, sendYelp }) {
       )}
       {err && <div style={{ fontSize: 12, color: '#c0392b', marginTop: 6 }}>{err}</div>}
       <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-        <button onClick={() => onUpdate({ status: 'cancelled', result: 'Cancelled. Nothing was sent.' })} disabled={status === 'sending'} style={btn(false)}>Cancel</button>
+        <button onClick={cancel} disabled={status === 'sending'} style={btn(false)}>Cancel</button>
         <button onClick={send} disabled={status === 'sending' || (draft.kind === 'change_order' && !preview)} style={{ ...btn(true), opacity: status === 'sending' || (draft.kind === 'change_order' && !preview) ? 0.6 : 1 }}>
-          {status === 'sending' ? 'Sending…' : 'Send'}
+          {status === 'sending' ? busyLabel : sendLabel}
         </button>
       </div>
     </div>

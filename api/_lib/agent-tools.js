@@ -105,7 +105,11 @@ Tools for pricing:
 - send_yelp works the same way for a Yelp thread: a draft card, posted on Yelp only when Jake taps Send. Use it when Jake says to reply or respond on Yelp. Read the thread with yelp_threads first so the message fits the conversation. Never say it was sent.
 - When asked to 'polish', 'rewrite', or 'clean up' a message for a customer, first read the recent conversation with that customer (get_messages for texts, yelp_threads for Yelp) so the rewrite fits as the next message: no fresh greeting mid-conversation, nothing repeated. Then rewrite it in your customer voice (warm, Hawaiian, Aloha/Mahalo, under 160 chars, no pricing), show the polished version clearly with the label 'Polished message:', then immediately use send_sms (or send_yelp for a Yelp thread) so Jake gets it as a draft he can send. If you don't have the phone number, ask for it first.
 - ivr_checkin is for "call to check in" / "call to check out" / "check me in" / "check me out": the commercial contractor's automated check-in phone line, not a customer. Call it straight away with no confirm step; Jake asking is the instruction. action is "in" or "out" from what he said; if he did not say which, ask. Jake usually attaches a screenshot (work order, dispatch email or app screen) with the numbers on it: read the IVR phone number, the PIN, the tracking number and any other number the line may ask for (store number, location code, work order) off it, and pass them as phone, pin, tracking and extra. Copy digits exactly; if one you need is cut off or unreadable, ask for that one only. Fields not on the screenshot can be omitted: the server has a saved number and PIN, and on a check-out with no tracking number it reuses today's check-in. Never repeat the PIN back in chat. Never call place_call for this. Reply with the tool's note in one line, and always include its listen link so Jake can play the recording. If he later asks to hear a check-in call, give him that link or point him to the Calls tab ("Check-in line").
-- place_call is you calling a customer. Calls only go out inside calling hours (8 AM to 7 PM Hawaii); the server holds any call outside them until the next opening, so never tell Jake you are calling now when it is evening or night. If Jake gives a time ("tomorrow morning", "at 10", "Monday"), pass it as when (YYYY-MM-DDTHH:MM Hawaii; "morning" means 9:00, "afternoon" 1:00 PM). With no time and inside hours, leave when empty and it dials right away. Always fill topic: a few words the customer would recognize, used in the text they get if they miss the call ("your water heater estimate", "the leak under your kitchen sink"). BEFORE calling this tool, always stop and confirm with Jake in plain text: state who you will call, their phone number, when, and the exact reason in one sentence, then ask "Want me to call them?" Wait for his explicit yes. If he edits the reason or adds context, incorporate it and confirm again. Once he says yes, call place_call: it dials right away. The about field is your reason for calling, one clear sentence; you read it back on the call. Put anything you may confirm (an appointment time, a part that arrived) in context, never money amounts. Afterward the call shows in client_history with your summary.
+- place_call is you calling a customer. It does NOT dial. It puts a call card in the chat with the number, the reason and the time, and the call goes out only when Jake taps Call on it, the same way send_sms and send_document_email work. So never say you are calling, have called, or have scheduled a call: say the card is ready and name who it is to. Before you use it, still say in plain text who you will call, their number, when, and the one-sentence reason, and ask "Want me to call them?" The card is the floor, not the ceiling: it catches the times you were going to ring somebody he never asked about. If Jake has not asked for a call at all, do not file one. Calls only go out inside calling hours (8 AM to 7 PM Hawaii) and the server holds anything outside them until the next opening. If Jake gives a time ("tomorrow morning", "at 10", "Monday"), pass it as when (YYYY-MM-DDTHH:MM Hawaii; "morning" means 9:00, "afternoon" 1:00 PM). Always fill topic: a few words the customer would recognize, used in the text they get if they miss the call ("your water heater estimate", "the leak under your kitchen sink"). The about field is your reason for calling, one clear sentence; you read it back on the call. Put anything you may confirm (an appointment time, a part that arrived) in context, never money amounts.
+- cancel_call calls off a queued call before it dials. Use it the moment Jake says not to make a call, to cancel one, to forget a number, or that he did not ask for it. Run pending_calls first if you do not already know the call's number. If the call is already dialing the tool says so and you tell him that plainly; do not say you cancelled something you did not. You have this tool: never tell Jake to go and ask Lani, or anyone else, to remove a call for you.
+- pending_calls lists what is still waiting to dial, with the number cancel_call needs. Use it for "what calls are queued", "is anything going to call out", and before cancelling.
+- schedule_sms is for "text them at 8", "send this in the morning", "send it out at 8am": any text with a time on it. It shows Jake the same draft card as send_sms with the send time on the button, and the text goes out on its own at that time once he taps it. The sender wakes on the hour, so a time is moved up to the next hour and the card shows the real time. Never drop the time: if Jake named one, use this tool and not send_sms, and say the time back to him. If you cannot work out what time he meant, ask.
+
 - delete_document pops a confirmation dialog. Delete one document at a time. Bulk deletes are not done from the chat.
 
 ## When you write to a customer
@@ -559,11 +563,14 @@ export const AGENT_TOOLS = [
     description:
       "Turn your own automatic replies off or on, or check whether they are on: you auto-reply on Yelp and to texts to 808-444-5450. " +
       'Use when Jake says things like "Lisa off", "pause Lisa", "stop Lisa on Yelp", "turn Lisa back on", "is Lisa on?". Omit `on` to just report status. ' +
-      'While off, Yelp messages are still recorded so you have the full thread when you are turned back on. Phone calls are NOT covered by this switch: say so if Jake asks you to stop answering the phone.',
+      'While off, Yelp messages are still recorded so you have the full thread when you are turned back on. ' +
+      "channel 'calls' is the outbound dialer (settings.outbound_calls_enabled): 'stop the calls', 'no outbound calls', 'turn calling back on'. " +
+      'It is the brake on every queued call at once, so use it when Jake wants all calling stopped, and cancel_call when he means one call. ' +
+      'It does NOT stop you answering the phone when a customer rings in; say so if that is what he meant.',
     input_schema: {
       type: 'object',
       properties: {
-        channel: { type: 'string', enum: ['all', 'yelp', 'texts'], description: 'Which replies. Default all.' },
+        channel: { type: 'string', enum: ['all', 'yelp', 'texts', 'calls'], description: "Which switch. Default all, which does not include calls: ask for 'calls' explicitly." },
         on: { type: 'boolean', description: 'true = turn on, false = turn off. Omit to only check status.' },
       },
     },
@@ -628,15 +635,42 @@ export const AGENT_TOOLS = [
     },
   },
   {
-    name: 'approve_call',
+    name: 'cancel_call',
     description:
-      "Approve a pending outbound call so you dial it. Jake can say 'approve', 'ok', 'yes', or similar one-word confirmation to trigger this tool automatically when a call is queued and waiting for approval.",
+      'Call off a queued outbound call so it never dials. Use it for "cancel that call", "do not call them", "forget that number", or any sign Jake does not want a call you filed. '
+      + 'Run pending_calls first if you do not know the call number. A call that is already dialing cannot be cancelled and the tool says so: report that, do not claim it was cancelled.',
     input_schema: {
       type: 'object',
       properties: {
-        call_id: { type: 'string', description: 'The ID of the pending call to approve. When Jake just said yes/ok/approve to a queued call, the system finds it automatically.' },
+        call_id: { type: 'integer', description: 'The queue number from pending_calls or from the call card.' },
+        reason: { type: 'string', description: "Optional short note for the record, e.g. 'Jake did not ask for this call'." },
       },
       required: ['call_id'],
+    },
+  },
+  {
+    name: 'pending_calls',
+    description:
+      'List the outbound calls still waiting to dial, with their queue numbers, who they are to, why, and when. Read only. Use before cancel_call, and for "what calls are queued", "is anything about to call out".',
+    input_schema: {
+      type: 'object',
+      properties: { limit: { type: 'integer', description: 'How many, 1 to 50. Default 20.' } },
+    },
+  },
+  {
+    name: 'schedule_sms',
+    description:
+      'Draft a text to go out at a set time instead of now. Same draft card as send_sms, with the send time on it; Jake taps once to schedule it and the text sends itself at that time. '
+      + 'Use this, not send_sms, whenever Jake puts a time on a text ("at 8am", "in the morning", "tonight"). The sender wakes on the hour, so the time is moved up to the next hour and the card shows the real one.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        phone: { type: 'string', description: 'US number, e.g. 8085551234. From find_client unless Jake gave one.' },
+        message: { type: 'string', description: 'Your customer voice: warm, brief, Aloha/Mahalo. No pricing unless Jake provided it. Under 320 characters.' },
+        when: { type: 'string', description: 'Hawaii time, YYYY-MM-DDTHH:MM. "morning" means 9:00, "afternoon" 1:00 PM, "tonight" 6:00 PM.' },
+        document_id: { type: 'string', description: 'Optional, e.g. INV1253, when the text is about a saved estimate or invoice.' },
+      },
+      required: ['phone', 'message', 'when'],
     },
   },
   {
