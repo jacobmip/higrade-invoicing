@@ -6986,10 +6986,46 @@ function useSnapCarousel(trackRef, index, count, setIndex) {
   return settle;
 }
 
+// v1.98.0: the invoice and estimate lists draw one screenful and add more as
+// the page scrolls, instead of every card in all four columns at once (several
+// hundred cards at launch). Totals, counts and search still read the whole
+// list; only the drawing is windowed. The window is remembered per list so
+// coming back from a document does not collapse it, and starts over when the
+// search or year changes.
+const LIST_PAGE = 40;
+const listWindow = {};
+function useListWindow(name, resetKey) {
+  const saved = listWindow[name];
+  const [limit, setLimit] = useState(saved && saved.key === resetKey ? saved.limit : LIST_PAGE);
+  const keyRef = useRef(resetKey);
+  useEffect(() => {
+    if (keyRef.current !== resetKey) { keyRef.current = resetKey; setLimit(LIST_PAGE); }
+  }, [resetKey]);
+  useEffect(() => { listWindow[name] = { key: resetKey, limit }; }, [name, resetKey, limit]);
+  return [limit, () => setLimit(n => n + LIST_PAGE)];
+}
+// Invisible marker under the last drawn card. Callers key it by the current
+// limit so each new page gets a fresh observer, which reports straight away if
+// the marker is already in range.
+function ListMore({ onMore }) {
+  const ref = useRef(null);
+  const cb = useRef(onMore);
+  cb.current = onMore;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof IntersectionObserver === "undefined") { cb.current(); return; }
+    const io = new IntersectionObserver(es => { if (es.some(e => e.isIntersecting)) cb.current(); }, { rootMargin: "800px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, []);
+  return <div ref={ref} style={{ height: 1 }} />;
+}
+
 function InvoiceList({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, onShare, onSend, onPrint, onGetLink, onTogglePaid, onRecordPayment, onDuplicate, setSubHeader }) {
   const TABS = ["all", "outstanding", "unsent", "paid"];
   const [tab, setTab] = useState("all");
   const [search, setSearch] = useState("");
+  const [limit, showMore] = useListWindow("invoices", search);
   const unsentIds = unsentIdsFor(allDocs || invoices);
   // Active invoice for the long-press quick-actions sheet. null means closed.
   const [menuInv, setMenuInv] = useState(null);
@@ -7050,7 +7086,8 @@ function InvoiceList({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, on
   // in from the side as you drag, and snaps with a smooth animation on release.
   const renderColumn = (key) => {
     const list = filterFor(key);
-    const yrs = [...new Set(list.map(i => i.year || new Date(i.date).getFullYear()))].sort((a, b) => b - a);
+    const shown = list.slice(0, limit);
+    const yrs = [...new Set(shown.map(i => i.year || new Date(i.date).getFullYear()))].sort((a, b) => b - a);
     const yrTotal = (yr) => list.filter(i => (i.year || new Date(i.date).getFullYear()) === yr).reduce((s, i) => s + calcTotals(i).total, 0);
     if (list.length === 0) {
       return (
@@ -7061,13 +7098,13 @@ function InvoiceList({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, on
         </div>
       );
     }
-    return yrs.map(yr => (
+    return <>{yrs.map(yr => (
       <div key={yr}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 4px", marginBottom: 6 }}>
           <span style={{ fontSize: 12, fontWeight: 700, color: "#8899bb", letterSpacing: 1, fontFamily: "'Barlow Condensed', sans-serif", textTransform: "uppercase" }}>{yr}</span>
           <span style={{ fontSize: 13, fontWeight: 700, color: "#555" }}>{fmt(yrTotal(yr))}</span>
         </div>
-        {list.filter(i => (i.year || new Date(i.date).getFullYear()) === yr).map(inv => {
+        {shown.filter(i => (i.year || new Date(i.date).getFullYear()) === yr).map(inv => {
           const t = calcTotals(inv);
           const { label: statusLabel, color: pillColor } = statusDisplay(inv);
           const lastMethod = inv.status === "paid" && (inv.payments || []).length > 0 ? inv.payments[inv.payments.length - 1].method : null;
@@ -7082,7 +7119,7 @@ function InvoiceList({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, on
           );
         })}
       </div>
-    ));
+    ))}{list.length > limit && <ListMore key={limit} onMore={showMore} />}</>;
   };
 
   return (
@@ -7168,6 +7205,7 @@ function EstimatesTab({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, o
     return [...ys].sort((a, b) => b - a);
   }, [invoices]);
   const [yearFilter, setYearFilter] = useState(new Date().getFullYear());
+  const [limit, showMore] = useListWindow("estimates", `${yearFilter}|${search}`);
   // Native scroll-snap carousel, kept on a column by useSnapCarousel.
   const trackRef = useRef(null);
   const onScroll = useSnapCarousel(trackRef, tabIndex, TABS.length, (i) => setTab(TABS[i]));
@@ -7241,7 +7279,8 @@ function EstimatesTab({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, o
 
   const renderColumn = (key) => {
     const list = filterFor(key);
-    const yrs = [...new Set(list.map(i => i.year || new Date(i.date).getFullYear()))].sort((a, b) => b - a);
+    const shown = list.slice(0, limit);
+    const yrs = [...new Set(shown.map(i => i.year || new Date(i.date).getFullYear()))].sort((a, b) => b - a);
     const yrTotal = (yr) => list.filter(i => (i.year || new Date(i.date).getFullYear()) === yr).reduce((s, i) => s + calcTotals(i).total, 0);
     if (list.length === 0) {
       return (
@@ -7252,13 +7291,13 @@ function EstimatesTab({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, o
         </div>
       );
     }
-    return yrs.map(yr => (
+    return <>{yrs.map(yr => (
       <div key={yr}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 4px", marginBottom: 6 }}>
           <span style={{ fontSize: 12, fontWeight: 700, color: "#8899bb", letterSpacing: 1, fontFamily: "'Barlow Condensed', sans-serif", textTransform: "uppercase" }}>{yr}</span>
           <span style={{ fontSize: 13, fontWeight: 700, color: "#555" }}>{fmt(yrTotal(yr))}</span>
         </div>
-        {list.filter(i => (i.year || new Date(i.date).getFullYear()) === yr).map(inv => {
+        {shown.filter(i => (i.year || new Date(i.date).getFullYear()) === yr).map(inv => {
           const t = calcTotals(inv);
           const pill = estimateDisplay(inv);
           const pillLabel = pill.label;
@@ -7268,7 +7307,7 @@ function EstimatesTab({ isAdmin, invoices, allDocs, onNew, onSelect, onDelete, o
           );
         })}
       </div>
-    ));
+    ))}{list.length > limit && <ListMore key={limit} onMore={showMore} />}</>;
   };
 
   return (
